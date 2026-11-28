@@ -973,10 +973,13 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Build native FFI runtime library, bytecode compiler, and native probe failed" >&3' ERR
           exec >/dev/null 2>&1
-          cargo build --locked --manifest-path sdk/native/Cargo.toml --lib --bin pocketjs_bytecode --bin pocket_probe
+          cargo_bins=(--lib --bin pocketjs_bytecode)
+          if grep -qF '"screenshot"' sdk/native/src/bin/pocket_probe.rs 2>/dev/null; then
+            cargo_bins+=(--bin pocket_probe)
+          fi
+          cargo build --locked --manifest-path sdk/native/Cargo.toml "${cargo_bins[@]}"
           [[ -f sdk/native/target/debug/libpocket_flutter.so ]]
           [[ -x sdk/native/target/debug/pocketjs_bytecode ]]
-          [[ -x sdk/native/target/debug/pocket_probe ]]
 
       - name: Run Flutter background FFI visual regression
         working-directory: pocket-source/sdk/packages/pocket_flutter
@@ -1040,9 +1043,10 @@ jobs:
           base_log="$(mktemp)"
           diff_log="$(mktemp)"
           native_diff_log="$(mktemp)"
+          native_cap_log="$(mktemp)"
           build_log="$(mktemp)"
           cleanup_visual() {
-            rm -f "$cand_log" "$base_log" "$diff_log" "$native_diff_log" "$build_log"
+            rm -f "$cand_log" "$base_log" "$diff_log" "$native_diff_log" "$native_cap_log" "$build_log"
             git -C "$candidate_tree" worktree remove --force "$baseline_tree" >/dev/null 2>&1 || true
             rm -rf "$baseline_tree" "$candidate_out" "$baseline_out" "$candidate_native_out" "$baseline_native_out"
           }
@@ -1090,8 +1094,16 @@ jobs:
               (cd "$tree/sdk" && python3 scripts/prepare_upstream.py && bun install --frozen-lockfile --cwd .cache/pocketjs)
             fi
             stage="$label: build native host and bytecode compiler"
-            if [[ ! -f "$tree/sdk/native/target/debug/libpocket_flutter.so" || ! -x "$tree/sdk/native/target/debug/pocketjs_bytecode" ]]; then
-              (cd "$tree" && cargo build --locked --manifest-path sdk/native/Cargo.toml --lib --bin pocketjs_bytecode)
+            local need_probe=false
+            if grep -qF '"screenshot"' "$tree/sdk/native/src/bin/pocket_probe.rs" 2>/dev/null; then
+              need_probe=true
+            fi
+            if [[ ! -f "$tree/sdk/native/target/debug/libpocket_flutter.so" || ! -x "$tree/sdk/native/target/debug/pocketjs_bytecode" || ( "$need_probe" == true && ! -x "$tree/sdk/native/target/debug/pocket_probe" ) ]]; then
+              local cargo_bins=(--lib --bin pocketjs_bytecode)
+              if [[ "$need_probe" == true ]]; then
+                cargo_bins+=(--bin pocket_probe)
+              fi
+              (cd "$tree" && cargo build --locked --manifest-path sdk/native/Cargo.toml "${cargo_bins[@]}")
             fi
             [[ -f "$tree/sdk/native/target/debug/libpocket_flutter.so" ]]
             [[ -x "$tree/sdk/native/target/debug/pocketjs_bytecode" ]]
@@ -1187,6 +1199,7 @@ jobs:
               "POCKET_VISUAL_GALLERY_PNG": "Settings navigation",
               "POCKET_VISUAL_SETTINGS_START": "Settings asset load",
               "POCKET_VISUAL_SETTINGS_MOUNTED": "Settings guest startup",
+              "POCKET_VISUAL_SETTINGS_NAVIGATE": "Settings route load",
               "POCKET_VISUAL_SETTINGS": "Settings PNG",
               "POCKET_VISUAL_SETTINGS_PNG": "teardown",
           }
@@ -1274,42 +1287,54 @@ jobs:
           rm -rf "$report_dir"
           mkdir -p "$report_dir"
           native_diff_status=0
-          if [[ -f "$candidate_tree/sdk/scripts/visual_acceptance.ts" && -x "$candidate_tree/sdk/native/target/debug/pocket_probe" ]]; then
-            stage="capture native headless visual acceptance pages"
-            if [[ ! -d "$candidate_tree/sdk/node_modules" ]]; then
-              (cd "$candidate_tree/sdk" && npm install --ignore-scripts --legacy-peer-deps --no-audit --no-fund)
+          if [[ -f "$candidate_tree/sdk/scripts/visual_acceptance.ts" ]]; then
+            if [[ ! -x "$baseline_tree/sdk/native/target/debug/pocket_probe" || ! -x "$candidate_tree/sdk/native/target/debug/pocket_probe" ]]; then
+              echo "Skipping native headless visual acceptance stage because baseline or candidate predates pocket_probe screenshot support." >&3
+            else
+              stage="capture native headless visual acceptance pages"
+              if [[ ! -d "$candidate_tree/sdk/node_modules" ]]; then
+                (cd "$candidate_tree/sdk" && npm install --ignore-scripts --legacy-peer-deps --no-audit --no-fund)
+              fi
+              rm -rf "$baseline_native_out" "$candidate_native_out"
+              if ! NODE_PATH="$candidate_tree/sdk/node_modules" \
+                bun "$candidate_tree/sdk/pocket.ts" verify-visual capture \
+                --preset=showcase \
+                --bytecode="$baseline_tree/demo/assets/app.qjbc" \
+                --pak="$baseline_tree/demo/assets/app.pak" \
+                --out="$baseline_native_out" \
+                --probe="$baseline_tree/sdk/native/target/debug/pocket_probe" \
+                --sdk-root="$candidate_tree/sdk" >"$native_cap_log" 2>&1; then
+                cat "$native_cap_log" >&3
+                return 1
+              fi
+              cat "$native_cap_log" >&3
+              if ! NODE_PATH="$candidate_tree/sdk/node_modules" \
+                bun "$candidate_tree/sdk/pocket.ts" verify-visual capture \
+                --preset=showcase \
+                --bytecode="$candidate_tree/demo/assets/app.qjbc" \
+                --pak="$candidate_tree/demo/assets/app.pak" \
+                --out="$candidate_native_out" \
+                --probe="$candidate_tree/sdk/native/target/debug/pocket_probe" \
+                --sdk-root="$candidate_tree/sdk" >"$native_cap_log" 2>&1; then
+                cat "$native_cap_log" >&3
+                return 1
+              fi
+              cat "$native_cap_log" >&3
+              stage="compare native headless visual acceptance pages"
+              NODE_PATH="$candidate_tree/sdk/node_modules" \
+                bun "$candidate_tree/sdk/pocket.ts" verify-visual compare \
+                "$baseline_native_out" "$candidate_native_out" \
+                --out="$report_dir/native" \
+                --required=home,gallery,settings,home-dark >"$native_diff_log" 2>&1 || native_diff_status=$?
+              cat "$native_diff_log" >&3
+              {
+                printf '### Native headless visual acceptance (`pocket_probe`)\n\n'
+                printf -- '- **Baseline SHA**: `%s`\n' "$baseline_sha"
+                printf -- '- **Candidate SHA**: `%s`\n\n' "$candidate_sha"
+                cat "$native_diff_log"
+                printf '\n'
+              } >> "$GITHUB_STEP_SUMMARY"
             fi
-            rm -rf "$baseline_native_out" "$candidate_native_out"
-            NODE_PATH="$candidate_tree/sdk/node_modules" \
-              bun "$candidate_tree/sdk/pocket.ts" verify-visual capture \
-              --preset=showcase \
-              --bytecode="$baseline_tree/demo/assets/app.qjbc" \
-              --pak="$baseline_tree/demo/assets/app.pak" \
-              --out="$baseline_native_out" \
-              --probe="$candidate_tree/sdk/native/target/debug/pocket_probe" \
-              --sdk-root="$candidate_tree/sdk" >&3
-            NODE_PATH="$candidate_tree/sdk/node_modules" \
-              bun "$candidate_tree/sdk/pocket.ts" verify-visual capture \
-              --preset=showcase \
-              --bytecode="$candidate_tree/demo/assets/app.qjbc" \
-              --pak="$candidate_tree/demo/assets/app.pak" \
-              --out="$candidate_native_out" \
-              --probe="$candidate_tree/sdk/native/target/debug/pocket_probe" \
-              --sdk-root="$candidate_tree/sdk" >&3
-            stage="compare native headless visual acceptance pages"
-            NODE_PATH="$candidate_tree/sdk/node_modules" \
-              bun "$candidate_tree/sdk/pocket.ts" verify-visual compare \
-              "$baseline_native_out" "$candidate_native_out" \
-              --out="$report_dir/native" \
-              --required=home,gallery,settings,home-dark >"$native_diff_log" || native_diff_status=$?
-            cat "$native_diff_log" >&3
-            {
-              printf '### Native headless visual acceptance (`pocket_probe`)\n\n'
-              printf -- '- **Baseline SHA**: `%s`\n' "$baseline_sha"
-              printf -- '- **Candidate SHA**: `%s`\n\n' "$candidate_sha"
-              cat "$native_diff_log"
-              printf '\n'
-            } >> "$GITHUB_STEP_SUMMARY"
           fi
 
           stage="report differences between Flutter Showcase screenshots"
@@ -1321,9 +1346,9 @@ jobs:
             NODE_PATH="$candidate_tree/sdk/node_modules" \
               bun "$candidate_tree/sdk/pocket.ts" verify-visual compare \
               "$baseline_out" "$candidate_out" \
-              --out="$report_dir/flutter" >"$diff_log" || diff_status=$?
+              --out="$report_dir/flutter" >"$diff_log" 2>&1 || diff_status=$?
           else
-            /usr/bin/python3 "$GITHUB_WORKSPACE/.github/scripts/compare-pocket-page-pixels.py" "$baseline_out" "$candidate_out" >"$diff_log" || diff_status=$?
+            /usr/bin/python3 "$GITHUB_WORKSPACE/.github/scripts/compare-pocket-page-pixels.py" "$baseline_out" "$candidate_out" >"$diff_log" 2>&1 || diff_status=$?
           fi
           cat "$diff_log" >&3
           {
