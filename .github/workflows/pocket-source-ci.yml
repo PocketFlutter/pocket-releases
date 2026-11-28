@@ -443,7 +443,7 @@ jobs:
             else
               rc=$?
               echo "::error::FAIL: $suite (exit=$rc)" >&3
-              grep -oE '[0-9]+ (pass|fail)|Ran [0-9]+ tests|(SyntaxError|ReferenceError|TypeError|ResolveMessage):|Cannot find (package|module) "[^"]+"' /tmp/back-gesture-suite.log | head -n 8 >&3 || true
+              grep -oE '[0-9]+ (pass|fail)|Ran [0-9]+ tests|(SyntaxError|ReferenceError|TypeError|ResolveMessage):|Cannot find (package|module) "[^"]+"|(Expected|Received): .*' /tmp/back-gesture-suite.log | head -n 12 >&3 || true
               printf -- '- **%s**: FAIL (exit=%d)\n' "$suite" "$rc" >> "$GITHUB_STEP_SUMMARY"
               failed=1
             fi
@@ -761,7 +761,12 @@ jobs:
           phase="pub_get"
           flutter pub get --enforce-lockfile
           phase="analyze"
-          flutter analyze --no-fatal-infos lib test
+          if ! flutter analyze --no-fatal-infos lib test >/tmp/demo-analyze.log 2>&1; then
+            grep -oE '(error|warning) • [^•]+ • [a-z0-9_]+' /tmp/demo-analyze.log | sed -E 's/(error|warning) • .* • ([a-z0-9_]+)/\1:\2/' | sort | uniq -c | head -n 10 >&3 || true
+            rm -f /tmp/demo-analyze.log
+            false
+          fi
+          rm -f /tmp/demo-analyze.log
           phase="test"
           flutter test
 
