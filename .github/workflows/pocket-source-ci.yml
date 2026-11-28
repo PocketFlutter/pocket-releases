@@ -436,14 +436,18 @@ jobs:
               printf -- '- **%s**: SKIP\n' "$suite" >> "$GITHUB_STEP_SUMMARY"
               continue
             fi
-            if bun scripts/test_js.ts "$suite"; then
+            rc=0
+            if bun scripts/test_js.ts "$suite" >/tmp/back-gesture-suite.log 2>&1; then
               echo "PASS: $suite" >&3
               printf -- '- **%s**: PASS\n' "$suite" >> "$GITHUB_STEP_SUMMARY"
             else
-              echo "::error::FAIL: $suite" >&3
-              printf -- '- **%s**: FAIL\n' "$suite" >> "$GITHUB_STEP_SUMMARY"
+              rc=$?
+              echo "::error::FAIL: $suite (exit=$rc)" >&3
+              grep -oE '[0-9]+ (pass|fail)|Ran [0-9]+ tests|(SyntaxError|ReferenceError|TypeError|ResolveMessage):|Cannot find (package|module) "[^"]+"' /tmp/back-gesture-suite.log | head -n 8 >&3 || true
+              printf -- '- **%s**: FAIL (exit=%d)\n' "$suite" "$rc" >> "$GITHUB_STEP_SUMMARY"
               failed=1
             fi
+            rm -f /tmp/back-gesture-suite.log
           done
           exit "$failed"
 
@@ -751,10 +755,14 @@ jobs:
           POCKET_REQUIRE_REAL: "1"
         run: |
           exec 3>&1
-          trap 'echo "::error::Analyze and test Showcase demo Flutter host failed" >&3' ERR
+          phase="init"
+          trap 'echo "::error::Analyze and test Showcase demo Flutter host failed (phase=${phase:-unknown})" >&3' ERR
           exec >/dev/null 2>&1
+          phase="pub_get"
           flutter pub get --enforce-lockfile
+          phase="analyze"
           flutter analyze --no-fatal-infos lib test
+          phase="test"
           flutter test
 
       - *write_safe_summary
