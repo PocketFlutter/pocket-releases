@@ -419,6 +419,34 @@ jobs:
             exit 1
           fi
 
+      - name: Verify interactive back gesture JS suites
+        working-directory: pocket-source/sdk
+        run: |
+          suites=(
+            packages/pocket_ui/test/back_navigation.test.ts
+            tests/route_transition_back_gesture.test.ts
+            tests/system_surfaces_back_gesture.test.ts
+          )
+          exec 3>&1
+          exec >/dev/null 2>&1
+          failed=0
+          for suite in "${suites[@]}"; do
+            if [[ ! -f "$suite" ]]; then
+              echo "SKIP: $suite not present in pinned source" >&3
+              printf -- '- **%s**: SKIP\n' "$suite" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+            if bun scripts/test_js.ts "$suite"; then
+              echo "PASS: $suite" >&3
+              printf -- '- **%s**: PASS\n' "$suite" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::error::FAIL: $suite" >&3
+              printf -- '- **%s**: FAIL\n' "$suite" >> "$GITHUB_STEP_SUMMARY"
+              failed=1
+            fi
+          done
+          exit "$failed"
+
       - name: Install Chromium for browser regression tests
         working-directory: pocket-source/sdk
         run: |
@@ -697,6 +725,25 @@ jobs:
           flutter pub get --enforce-lockfile
           flutter analyze --no-fatal-infos lib test
           flutter test
+
+      - name: Verify pocket_system back-edge regression suite
+        working-directory: pocket-source/sdk/packages/pocket_system
+        run: |
+          if [[ ! -f test/pocket_back_edge_regression_test.dart ]]; then
+            echo "SKIP: test/pocket_back_edge_regression_test.dart not present in pinned source"
+            printf -- '- **pocket_system back-edge regression suite**: SKIP\n' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          exec 3>&1
+          exec >/dev/null 2>&1
+          if flutter pub get --enforce-lockfile && flutter test --no-pub test/pocket_back_edge_regression_test.dart; then
+            echo "PASS: test/pocket_back_edge_regression_test.dart" >&3
+            printf -- '- **pocket_system back-edge regression suite**: PASS\n' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::FAIL: test/pocket_back_edge_regression_test.dart" >&3
+            printf -- '- **pocket_system back-edge regression suite**: FAIL\n' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
 
       - name: Analyze and test Showcase demo Flutter host
         working-directory: pocket-source/demo
