@@ -652,11 +652,15 @@ jobs:
         run: |
           exec 3>&1
           exec >/dev/null 2>&1
-          if flutter pub get --enforce-lockfile && flutter test --no-pub test/system_host_platform_catalog_test.dart test/system_host_platform_catalog_coverage_test.dart; then
-            echo "PASS: test/system_host_platform_catalog_test.dart test/system_host_platform_catalog_coverage_test.dart" >&3
+          tests=(test/system_host_platform_catalog_test.dart test/system_host_platform_catalog_coverage_test.dart)
+          if [[ -f test/pocket_open_platform_host_test.dart ]]; then
+            tests+=(test/pocket_open_platform_host_test.dart)
+          fi
+          if flutter pub get --enforce-lockfile && flutter test --no-pub "${tests[@]}"; then
+            echo "PASS: ${tests[*]}" >&3
             printf -- '- **Open platform host signed catalog suite**: PASS\n' >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "::error::FAIL: test/system_host_platform_catalog_test.dart test/system_host_platform_catalog_coverage_test.dart" >&3
+            echo "::error::FAIL: ${tests[*]}" >&3
             printf -- '- **Open platform host signed catalog suite**: FAIL\n' >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
