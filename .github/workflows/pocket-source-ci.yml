@@ -345,7 +345,7 @@ jobs:
           exec >/dev/null 2>&1
           log_file="${RUNNER_TEMP:-/tmp}/studio-upgrade-win.log"
           if ! npm exec --yes --package=bun@1.4.4 -- bun test --timeout 60000 editor/test/studio_upgrade.test.ts editor/test/source_upgrade_git.test.ts scripts/tests/editor_service.test.ts scripts/tests/install_studio.test.ts >"$log_file" 2>&1; then
-            sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' "$log_file" | tr -d '\r' | grep -E '^\((fail|timeout)\)|^[[:space:]]*(error|Error|AssertionError|SyntaxError|ReferenceError|TypeError|ResolveMessage|TimeoutError):|^[[:space:]]*(Expected|Received):|timed out after [0-9]+ms|[0-9]+ (pass|fail)|Ran [0-9]+ tests' | head -n 50 >&3 || true
+            sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' "$log_file" | tr -d '\r' | grep -E '\[upgrade lifecycle|^\((fail|timeout)\)|^[[:space:]]*(error|Error|AssertionError|SyntaxError|ReferenceError|TypeError|ResolveMessage|TimeoutError):|^[[:space:]]*(Expected|Received):|timed out after [0-9]+ms|[0-9]+ (pass|fail)|Ran [0-9]+ tests' | head -n 80 >&3 || true
             rm -f "$log_file"
             false
           fi
@@ -578,7 +578,11 @@ jobs:
             editor/test/preview_idle_mini_app.test.ts \
             editor/test/preview_storage.test.ts \
             editor/test/cloudflare_and_packages_studio.test.ts >"$log_file" 2>&1; then
-            sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' "$log_file" | tr -d '\r' | sed -E 's|^FAILED: .*/pocket-source/|FAILED: |' | grep -E '^Isolated JS suites:|^FAILED:|^\((fail|timeout)\)|^[[:space:]]*(error|Error|AssertionError|SyntaxError|ReferenceError|TypeError|ResolveMessage|TimeoutError):|^[[:space:]]*(Expected|Received):|timed out after [0-9]+ms' | head -n 80 >&3 || true
+            cleaned_log="${log_file}.clean"
+            sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' "$log_file" | tr -d '\r' | sed -E 's|^FAILED: .*/pocket-source/|FAILED: |' >"$cleaned_log"
+            grep -E '^Isolated JS suites:|^FAILED:' "$cleaned_log" | head -n 60 >&3 || true
+            grep -E '^\((fail|timeout)\)|^[[:space:]]*(error|Error|AssertionError|SyntaxError|ReferenceError|TypeError|ResolveMessage|TimeoutError):|^[[:space:]]*(Expected|Received):|timed out after [0-9]+ms' "$cleaned_log" | head -n 80 >&3 || true
+            rm -f "$cleaned_log"
             rm -f "$log_file"
             false
           fi
