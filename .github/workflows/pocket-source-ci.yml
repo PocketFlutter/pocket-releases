@@ -4,86 +4,50 @@ on:
   workflow_dispatch:
     inputs:
       source_sha:
-        description: Exact 40-hex commit SHA on PocketFlutter/Pocket main or reviewed source_branch
+        description: Exact 40-character commit at the tip of PocketFlutter/Pocket source_branch
         required: true
         type: string
       source_branch:
-        description: Optional canonical PocketFlutter/Pocket non-main branch name whose tip equals source_sha
-        required: false
-        default: ""
+        description: Canonical Pocket source branch
+        required: true
         type: string
-      run_draw_list_benchmark:
-        description: Run only native regressions and the DrawList release ablation
-        default: false
-        type: boolean
-      run_visual_regression:
-        description: Run only the Showcase page screenshot comparison
-        default: false
-        type: boolean
-      visual_baseline_sha:
-        description: Optional exact 40-hex commit SHA on PocketFlutter/Pocket main for page screenshot pixel comparison
-        required: false
-        default: ""
+      recipient_cert_b64:
+        description: Base64-encoded ephemeral PEM certificate (public certificate only)
+        required: true
         type: string
-      run_vector_benchmarks:
-        description: Run optional Rust, JS, and Flutter vector/SVG benchmark lanes
-        default: false
-        type: boolean
-      isolate_source_queue:
-        description: Give the pinned source SHA its own concurrency queue
-        default: false
-        type: boolean
 
 permissions:
   contents: read
 
-concurrency:
-  group: pocket-source-ci-${{ github.ref }}${{ inputs.run_visual_regression && '-visual' || '' }}${{ inputs.isolate_source_queue && format('-{0}', inputs.source_sha) || '' }}
-  cancel-in-progress: false
-
-defaults:
-  run:
-    shell: bash
-
 jobs:
-  architecture-and-rust:
-    name: architecture-and-rust
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.run_draw_list_benchmark && !inputs.run_visual_regression
+  dk-deployment:
+    if: github.ref == 'refs/heads/codex/dk-deployment-ci' && github.triggering_actor == 'CodeEagle'
     runs-on: ubuntu-24.04
-    environment: pocket-source-ci
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+
     steps:
-      - &validate_source_inputs
-        name: Validate source SHA, optional branch, and credential availability
-        working-directory: ${{ github.workspace }}
+      - name: Validate inputs and initialize handoff
         env:
           SOURCE_SHA: ${{ inputs.source_sha }}
           SOURCE_BRANCH: ${{ inputs.source_branch }}
-          VISUAL_BASELINE_SHA: ${{ inputs.visual_baseline_sha }}
+          RECIPIENT_CERT_B64: ${{ inputs.recipient_cert_b64 }}
           SOURCE_KEY_AVAILABLE: ${{ secrets.POCKET_SOURCE_SSH_KEY != '' }}
-          RUN_DRAW_LIST_BENCHMARK: ${{ inputs.run_draw_list_benchmark }}
-          RUN_VISUAL_REGRESSION: ${{ inputs.run_visual_regression }}
         run: |
-          if [[ "$RUN_DRAW_LIST_BENCHMARK" == true && "$RUN_VISUAL_REGRESSION" == true ]]; then
-            echo "::error::run_draw_list_benchmark and run_visual_regression are mutually exclusive"
-            exit 1
-          fi
-          [[ "$SOURCE_KEY_AVAILABLE" == true ]] || { echo "::error::Missing POCKET_SOURCE_SSH_KEY"; exit 1; }
-          [[ "$SOURCE_SHA" =~ ^[0-9a-fA-F]{40}$ ]] || { echo "::error::Expected a 40-character hexadecimal source SHA"; exit 1; }
-          if [[ -n "$VISUAL_BASELINE_SHA" && ! "$VISUAL_BASELINE_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
-            echo "::error::Expected a 40-character hexadecimal visual_baseline_sha"
-            exit 1
-          fi
-          if [[ -n "$SOURCE_BRANCH" ]]; then
-            if [[ "$SOURCE_BRANCH" == "main" || "$SOURCE_BRANCH" == -* || "$SOURCE_BRANCH" == refs/* || "$SOURCE_BRANCH" == origin/* || "$SOURCE_BRANCH" == pull/* || "$SOURCE_BRANCH" == pr/* ]] ||
-               ! git check-ref-format --branch "$SOURCE_BRANCH" >/dev/null 2>&1 ||
-               ! git check-ref-format "refs/remotes/origin/$SOURCE_BRANCH" >/dev/null 2>&1; then
-              echo "::error::source_branch must be a valid non-main canonical branch name (fork PR refs rejected)"
-              exit 1
-            fi
-          fi
+          set -euo pipefail
+          [[ "$SOURCE_KEY_AVAILABLE" == true && "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$SOURCE_BRANCH" == codex/dk-deployment ]]
+          [[ "${#RECIPIENT_CERT_B64}" -le 8192 && "$RECIPIENT_CERT_B64" =~ ^[A-Za-z0-9+/=]+$ ]]
+          umask 077
+          handoff="$RUNNER_TEMP/dk-deployment-handoff"
+          mkdir "$handoff"
+          printf '%s' "$RECIPIENT_CERT_B64" | base64 --decode > "$handoff/recipient.pem"
+          openssl x509 -in "$handoff/recipient.pem" -noout -checkend 0 >/dev/null
+          printf 'DK_HANDOFF=%s\n' "$handoff" >> "$GITHUB_ENV"
 
-      - &checkout_source
-        name: Checkout private Pocket source
+      - name: Check out private Pocket source
         uses: actions/checkout@v7
         with:
           repository: PocketFlutter/Pocket
@@ -93,210 +57,15 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      - &verify_source_ancestry
-        name: Verify pinned SHA and canonical source ancestry or branch tip
-        working-directory: ${{ github.workspace }}/pocket-source
+      - name: Verify source SHA equals the canonical branch tip
+        working-directory: pocket-source
         env:
           SOURCE_SHA: ${{ inputs.source_sha }}
           SOURCE_BRANCH: ${{ inputs.source_branch }}
-          VISUAL_BASELINE_SHA: ${{ inputs.visual_baseline_sha }}
         run: |
-          expected="${SOURCE_SHA,,}"
-          if [[ "$(git rev-parse --verify HEAD 2>/dev/null)" != "$expected" ]]; then
-            echo "::error::Source SHA must match checkout HEAD"
-            exit 1
-          fi
-          if [[ -z "$SOURCE_BRANCH" ]]; then
-            if ! git merge-base --is-ancestor "$expected" refs/remotes/origin/main >/dev/null 2>&1; then
-              echo "::error::Source SHA must match checkout HEAD and be an ancestor of canonical source main"
-              exit 1
-            fi
-          else
-            remote_ref="refs/remotes/origin/$SOURCE_BRANCH"
-            if [[ "$(git rev-parse --verify "${remote_ref}^{commit}" 2>/dev/null)" != "$expected" ]]; then
-              echo "::error::Source SHA must equal the exact remote tracking branch HEAD on canonical PocketFlutter/Pocket"
-              exit 1
-            fi
-          fi
-          if [[ -n "$VISUAL_BASELINE_SHA" ]]; then
-            baseline_expected="${VISUAL_BASELINE_SHA,,}"
-            if [[ "$(git rev-parse --verify "${baseline_expected}^{commit}" 2>/dev/null)" != "$baseline_expected" ]] ||
-               ! git merge-base --is-ancestor "$baseline_expected" refs/remotes/origin/main >/dev/null 2>&1; then
-              echo "::error::visual_baseline_sha must be an ancestor of canonical source main"
-              exit 1
-            fi
-          fi
-
-      - name: Verify repository architecture contracts
-        working-directory: pocket-source
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Verify repository architecture contracts failed" >&3' ERR
-          exec >/dev/null 2>&1
-          python3 sdk/scripts/check_architecture.py
-
-      - name: Verify maintained public API documentation inventory
-        working-directory: pocket-source
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Verify maintained public API documentation inventory failed" >&3' ERR
-          exec >/dev/null 2>&1
-          python3 sdk/scripts/check_api_docs.py
-
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.3.9
-
-      - name: Verify SDK package registry and contract conformance
-        working-directory: pocket-source
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Verify SDK package registry and contract conformance failed" >&3' ERR
-          exec >/dev/null 2>&1
-          bun sdk/scripts/check_registry_conformance.ts --json
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.98.1
-          components: clippy
-
-      - name: Install system patch tool
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Install system patch tool failed" >&3' ERR
-          exec >/dev/null 2>&1
-          sudo apt-get update
-          sudo apt-get install -y patch gdb llvm
-
-      - name: Prepare pinned PocketJS upstream
-        working-directory: pocket-source/sdk
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Prepare pinned PocketJS upstream failed" >&3' ERR
-          exec >/dev/null 2>&1
-          python3 scripts/prepare_upstream.py
-          bun install --frozen-lockfile --cwd .cache/pocketjs
-
-      - name: Clippy native host and worker runtime
-        working-directory: pocket-source
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Clippy native host and worker runtime failed" >&3' ERR
-          exec >/dev/null 2>&1
-          cargo clippy --locked --manifest-path sdk/native/Cargo.toml --all-targets
-
-      - name: Diagnose native memory safety with AddressSanitizer
-        id: asan-tests
-        working-directory: pocket-source
-        env:
-          RUSTC_BOOTSTRAP: "1"
-          RUSTFLAGS: "-Zsanitizer=address -Cforce-frame-pointers=yes"
-          CFLAGS: "-fsanitize=address -fno-omit-frame-pointer"
-          CARGO_TARGET_DIR: /tmp/pocket-native-asan
-          ASAN_OPTIONS: "detect_leaks=0:abort_on_error=1:disable_coredump=0"
-          ASAN_SYMBOLIZER_PATH: /usr/bin/llvm-symbolizer
-          RUST_TEST_NOCAPTURE: "1"
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Diagnose native memory safety with AddressSanitizer failed" >&3' ERR
-          exec >/dev/null 2>&1
-          ulimit -c unlimited
-          sudo sysctl -w kernel.core_pattern=/tmp/pocket-native-asan-core.%p
-          for attempt in $(seq 1 20); do
-            echo "Native AddressSanitizer ${attempt}/20"
-            timeout --signal=ABRT --kill-after=5s 120s cargo test --locked --manifest-path sdk/native/Cargo.toml --target x86_64-unknown-linux-gnu --lib
-          done
-
-      - name: Test native host and worker runtime
-        id: native-tests
-        working-directory: pocket-source
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Test native host and worker runtime failed" >&3' ERR
-          exec >/dev/null 2>&1
-          ulimit -c unlimited
-          sudo sysctl -w kernel.core_pattern=/tmp/pocket-native-core.%p
-          timeout --signal=ABRT --kill-after=5s 60s cargo test --locked --manifest-path sdk/native/Cargo.toml
-          for attempt in $(seq 1 20); do
-            echo "Native parallel teardown stress ${attempt}/20"
-            if ! timeout --signal=ABRT --kill-after=5s 60s cargo test --locked --manifest-path sdk/native/Cargo.toml --lib > /tmp/pocket-native-stress.log 2>&1; then
-              cat /tmp/pocket-native-stress.log
-              exit 1
-            fi
-          done
-
-      - name: Diagnose a native test crash
-        if: failure() && (steps.native-tests.outcome == 'failure' || steps.asan-tests.outcome == 'failure')
-        working-directory: pocket-source
-        env:
-          ASAN_TEST_OUTCOME: ${{ steps.asan-tests.outcome }}
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Diagnose a native test crash failed" >&3' ERR
-          exec >/dev/null 2>&1
-          shopt -s nullglob
-          if [[ "$ASAN_TEST_OUTCOME" == failure ]]; then
-            test_binary=$(find /tmp/pocket-native-asan/x86_64-unknown-linux-gnu/debug/deps -maxdepth 1 -type f -name 'pocket_flutter-*' -executable | head -1)
-            cores=(/tmp/pocket-native-asan-core.*)
-          else
-            cargo test --locked --manifest-path sdk/native/Cargo.toml --lib --no-run --message-format=json > /tmp/native-test-build.jsonl
-            test_binary=$(python3 -c 'import json; records=(json.loads(line) for line in open("/tmp/native-test-build.jsonl")); print(next(record["executable"] for record in records if record.get("executable")))')
-            cores=(/tmp/pocket-native-core.*)
-          fi
-          if ((${#cores[@]})); then
-            cat > /tmp/pocket-native-core-facts.py <<'PY'
-          import gdb
-          for thread in gdb.selected_inferior().threads():
-              thread.switch()
-              frame = gdb.newest_frame()
-              while frame:
-                  if frame.name() == "pocket_worker_runner_run":
-                      frame.select()
-                      gdb.execute("p *r")
-                      gdb.execute("p r->error")
-                  frame = frame.older()
-          PY
-            for core in "${cores[@]}"; do
-              gdb --batch -ex "thread apply all bt full" -ex "source /tmp/pocket-native-core-facts.py" "$test_binary" "$core"
-            done
-          elif [[ "$ASAN_TEST_OUTCOME" != failure ]]; then
-            timeout --signal=ABRT --kill-after=5s 60s gdb --batch -ex run -ex "thread apply all bt" --args "$test_binary"
-          fi
-
-      - &write_safe_summary
-        name: Record safe lane summary
-        if: always()
-        working-directory: ${{ github.workspace }}
-        env:
-          LANE_NAME: ${{ github.job }}
-          JOB_STATUS: ${{ job.status }}
-        run: |
-          printf -- '- **%s**: %s\n' "$LANE_NAME" "$JOB_STATUS" >> "$GITHUB_STEP_SUMMARY"
-
-      - &cleanup_source
-        name: Remove private source checkout
-        if: always()
-        working-directory: ${{ github.workspace }}
-        run: |
-          git -C pocket-source worktree remove --force "$GITHUB_WORKSPACE/pocket-source-baseline" 2>/dev/null || true
-          rm -rf pocket-source pocket-source-baseline pocket-visual-baseline pocket-visual-candidate pocket-visual-native-baseline pocket-visual-native-candidate pocket-visual-report "$RUNNER_TEMP"/pocket-studio-upgrade-diagnostics /tmp/pocket-native-* /tmp/native-test-build.jsonl /tmp/svg-fidelity-fixtures.json /tmp/flutter-bench.log /tmp/pocket-e2e-real-* 2>/dev/null || true
-
-  studio-upgrade-windows:
-    name: studio-upgrade-windows
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.run_draw_list_benchmark && !inputs.run_visual_regression
-    runs-on: windows-latest
-    timeout-minutes: 10
-    environment: pocket-source-ci
-    defaults:
-      run:
-        shell: bash
-        working-directory: pocket-source/sdk
-    steps:
-      - *validate_source_inputs
-
-      - *checkout_source
-
-      - *verify_source_ancestry
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
+          [[ "$(git rev-parse --verify "refs/remotes/origin/$SOURCE_BRANCH^{commit}")" == "$SOURCE_SHA" ]]
 
       - uses: actions/setup-node@v7
         with:
@@ -307,1166 +76,118 @@ jobs:
         with:
           bun-version: 1.3.9
 
-      - name: Install pinned compiler patch dependency
+      - name: Test, pack and smoke-test a clean installation
+        working-directory: pocket-source
         run: |
-          exec 3>&1
-          trap 'echo "::error::Install pinned compiler patch dependency failed" >&3' ERR
-          exec >/dev/null 2>&1
-          choco install patch -y --no-progress
-
-      - name: Prepare pinned compiler sources for Studio imports
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Prepare pinned compiler sources for Studio imports failed" >&3' ERR
-          exec >/dev/null 2>&1
-          python scripts/prepare_upstream.py
-          bun install --frozen-lockfile --cwd .cache/pocketjs
-
-      - name: Install SDK dependencies without install scripts
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Install SDK dependencies without install scripts failed" >&3' ERR
-          exec >/dev/null 2>&1
-          npm install --ignore-scripts --legacy-peer-deps --no-audit --no-fund
-
-      - name: Install Playwright Chromium
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Install Playwright Chromium failed" >&3' ERR
-          exec >/dev/null 2>&1
-          npx playwright install chromium
-
-      - name: Verify Studio standalone and source upgrade on Windows
-        env:
-          POCKET_SOURCE_BUILD: "1"
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Verify Studio standalone and source upgrade on Windows failed" >&3' ERR
-          exec >/dev/null 2>&1
-          npm exec --yes --package=bun@1.4.4 -- bun test --timeout 60000 editor/test/studio_upgrade.test.ts editor/test/source_upgrade_git.test.ts scripts/tests/editor_service.test.ts scripts/tests/install_studio.test.ts
-
-      - *write_safe_summary
-
-      - *cleanup_source
-
-  js-sdk-and-guest:
-    name: js-sdk-and-guest
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.run_draw_list_benchmark && !inputs.run_visual_regression
-    runs-on: ubuntu-24.04
-    environment: pocket-source-ci
-    steps:
-      - *validate_source_inputs
-
-      - *checkout_source
-
-      - *verify_source_ancestry
-
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          package-manager-cache: false
-
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.3.9
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.98.1
-          targets: wasm32-unknown-unknown
-
-      - name: Install system patch tool
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Install system patch tool failed" >&3' ERR
-          exec >/dev/null 2>&1
-          sudo apt-get update
-          sudo apt-get install -y patch llvm lld iproute2 net-tools lsof procps
-
-      - name: Prepare pinned PocketJS upstream
-        working-directory: pocket-source/sdk
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Prepare pinned PocketJS upstream failed" >&3' ERR
-          exec >/dev/null 2>&1
-          python3 scripts/prepare_upstream.py
-          bun install --frozen-lockfile --cwd .cache/pocketjs
-
-      - name: Install SDK JS dependencies
-        working-directory: pocket-source/sdk
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Install SDK JS dependencies failed" >&3' ERR
-          exec >/dev/null 2>&1
-          npm install --ignore-scripts --legacy-peer-deps --no-audit --no-fund
-
-      - name: Verify surfaces launch permit suite
-        working-directory: pocket-source/sdk
-        run: |
-          suites=()
-          if [[ -f packages/pocket_surfaces/test/launch_permit.test.ts ]]; then
-            suites+=(packages/pocket_surfaces/test/launch_permit.test.ts)
-          fi
-          if [[ -f packages/pocket_surfaces/test/platform_catalog.test.ts ]]; then
-            suites+=(packages/pocket_surfaces/test/platform_catalog.test.ts)
-          fi
-          if [[ ${#suites[@]} -eq 0 ]]; then
-            echo "SKIP: surfaces open platform suites not present in pinned source"
-            printf -- '- **Surfaces launch permit suite**: SKIP\n' >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          exec 3>&1
-          exec >/dev/null 2>&1
-          if bun scripts/test_js.ts "${suites[@]}"; then
-            echo "PASS: ${suites[*]}" >&3
-            printf -- '- **Surfaces launch permit suite**: PASS\n' >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "::error::FAIL: ${suites[*]}" >&3
-            printf -- '- **Surfaces launch permit suite**: FAIL\n' >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          umask 077
+          step_failed() {
+            echo "::error::$1 (private source output withheld)"
             exit 1
-          fi
+          }
 
-      - name: Verify interactive back gesture JS suites
-        working-directory: pocket-source/sdk
-        run: |
-          suites=(
-            packages/pocket_ui/test/back_navigation.test.ts
-            tests/route_transition_back_gesture.test.ts
-            tests/system_surfaces_back_gesture.test.ts
-          )
-          exec 3>&1
-          exec >/dev/null 2>&1
-          failed=0
-          for suite in "${suites[@]}"; do
-            if [[ ! -f "$suite" ]]; then
-              echo "SKIP: $suite not present in pinned source" >&3
-              printf -- '- **%s**: SKIP\n' "$suite" >> "$GITHUB_STEP_SUMMARY"
-              continue
-            fi
-            rc=0
-            if bun scripts/test_js.ts "$suite" >/tmp/back-gesture-suite.log 2>&1; then
-              echo "PASS: $suite" >&3
-              printf -- '- **%s**: PASS\n' "$suite" >> "$GITHUB_STEP_SUMMARY"
-            else
-              rc=$?
-              echo "::error::FAIL: $suite (exit=$rc)" >&3
-              grep -oE '[0-9]+ (pass|fail)|Ran [0-9]+ tests|(SyntaxError|ReferenceError|TypeError|ResolveMessage):|Cannot find (package|module) "[^"]+"|(Expected|Received): .*' /tmp/back-gesture-suite.log | head -n 12 >&3 || true
-              printf -- '- **%s**: FAIL (exit=%d)\n' "$suite" "$rc" >> "$GITHUB_STEP_SUMMARY"
-              failed=1
-            fi
-            rm -f /tmp/back-gesture-suite.log
+          bun test sdk/scripts/tests/artifact_upload sdk/editor/test/deployment_launcher.test.ts \
+            > "$DK_HANDOFF/tests.log" 2>&1 ||
+            step_failed 'Deployment source tests failed'
+
+          npm pack ./tools/dk-deployment --json --pack-destination "$DK_HANDOFF" \
+            > "$DK_HANDOFF/pack.json" 2> "$DK_HANDOFF/pack.log" ||
+            step_failed 'Package build failed'
+
+          filename="$(node --input-type=module - "$DK_HANDOFF/pack.json" <<'JS'
+          import { readFileSync } from 'node:fs';
+          const [pack] = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+          const expectedFiles = new Set([
+            'README.md', 'package.json', 'dist/LICENSE', 'dist/dk-deployment.js',
+            'dist/index.html', 'dist/panel.css', 'dist/panel.js',
+          ]);
+          if (pack?.name !== 'dk-deployment' ||
+              !/^dk-deployment-[0-9]+\.[0-9]+\.[0-9]+\.tgz$/.test(pack.filename) ||
+              pack.filename !== `dk-deployment-${pack.version}.tgz` ||
+              pack.files.length !== expectedFiles.size ||
+              !pack.files.every(({ path }) => expectedFiles.delete(path))) process.exit(1);
+          console.log(pack.filename);
+          JS
+          )" || step_failed 'Unexpected package metadata or contents'
+
+          npm install --prefix "$DK_HANDOFF/consumer" --offline --ignore-scripts \
+            --no-audit --no-fund "$DK_HANDOFF/$filename" > "$DK_HANDOFF/install.log" 2>&1 ||
+            step_failed 'Standalone package installation failed'
+
+          cd "$DK_HANDOFF/consumer"
+          export POCKET_ARTIFACT_UPLOAD_PORT=16439
+          ./node_modules/.bin/dk-deployment > "$DK_HANDOFF/smoke.log" 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          base_url="http://127.0.0.1:$POCKET_ARTIFACT_UPLOAD_PORT"
+          curl --silent --fail --noproxy '*' --max-time 3 --retry 8 --retry-connrefused \
+            --retry-delay 1 "$base_url/" -o "$DK_HANDOFF/response.html" ||
+            step_failed 'Standalone deployment panel startup failed'
+          grep -q 'name="pocket-panel-nonce"' "$DK_HANDOFF/response.html" ||
+            step_failed 'Standalone HTML did not contain a panel nonce'
+          for asset in panel.js panel.css; do
+            curl --silent --fail --noproxy '*' --max-time 3 "$base_url/$asset" \
+              -o "$DK_HANDOFF/$asset" && [[ -s "$DK_HANDOFF/$asset" ]] ||
+              step_failed 'Standalone static asset could not be served'
           done
-          exit "$failed"
 
-      - name: Install Chromium for browser regression tests
-        working-directory: pocket-source/sdk
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Install Chromium for browser regression tests failed" >&3' ERR
-          exec >/dev/null 2>&1
-          npx playwright install --with-deps chromium
+          printf 'DK_PACKAGE_FILENAME=%s\n' "$filename" >> "$GITHUB_ENV"
 
-      - name: Build current WebAssembly engine for browser suites
-        working-directory: pocket-source/sdk
-        env:
-          POCKET_WECHAT_LLVM_AR: /usr/bin/llvm-ar
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Build current WebAssembly engine for browser suites failed" >&3' ERR
-          exec >/dev/null 2>&1
-          bun scripts/build_web_engine.ts --outdir=.pocket-build/web-engine
-
-      - name: Install Showcase demo JS dependencies
-        working-directory: pocket-source/demo/js
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Install Showcase demo JS dependencies failed" >&3' ERR
-          exec >/dev/null 2>&1
-          bun install --ignore-scripts
-
-      - name: Build native probe and bytecode compiler
-        working-directory: pocket-source
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Build native probe and bytecode compiler failed" >&3' ERR
-          exec >/dev/null 2>&1
-          cargo build --locked --release --manifest-path sdk/native/Cargo.toml --bin pocket_probe --bin pocketjs_bytecode
-
-      - name: Fetch pinned official Hiyori sample resources
-        uses: actions/checkout@v7
-        with:
-          repository: Live2D/CubismNativeSamples
-          ref: b8024738f108e6003e4925193e8d5ec04cd18196
-          path: pocket-source/sdk/.cache/cubism-native-samples
-          sparse-checkout: Samples/Resources/Hiyori
-          persist-credentials: false
-
-      - name: Verify standalone Lantern guest build
-        working-directory: pocket-source/demo/js
-        env:
-          CUBISM_SDK_ROOT: ${{ github.workspace }}/pocket-source/sdk/.cache/cubism-native-samples
-          POCKET_SOURCE_BUILD: "1"
-          POCKET_COMPILER_PATH: ${{ github.workspace }}/pocket-source/sdk/.cache/pocketjs/tools/build.ts
-          POCKET_BYTECODE_BIN: ${{ github.workspace }}/pocket-source/sdk/native/target/release/pocketjs_bytecode
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Verify standalone Lantern guest build failed" >&3' ERR
-          exec >/dev/null 2>&1
-          bun scripts/build_mini_apps.ts --mini-app=lantern
-
-      - name: Verify Studio upgrade lifecycle before packaging
-        working-directory: pocket-source/sdk
-        env:
-          POCKET_SOURCE_BUILD: "1"
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Verify Studio upgrade lifecycle before packaging failed" >&3' ERR
-          exec >/dev/null 2>&1
-          npm exec --yes --package=bun@1.4.4 -- bun test --timeout 60000 editor/test/studio_upgrade.test.ts editor/test/source_upgrade_git.test.ts scripts/tests/editor_service.test.ts scripts/tests/install_studio.test.ts
-
-      - name: Verify Open SDK client, guest build and signed registry
-        working-directory: pocket-source/sdk
-        env:
-          POCKET_SOURCE_BUILD: "1"
-          POCKET_BYTECODE_BIN: ${{ github.workspace }}/pocket-source/sdk/native/target/release/pocketjs_bytecode
-        run: |
-          [[ -f packages/pocket_open_sdk/package.json ]] || exit 0
-          exec 3>&1
-          trap 'echo "::error::Open SDK package verification failed" >&3' ERR
-          exec >/dev/null 2>&1
-          bun test packages/pocket_open_sdk/test/client.test.ts
-          bun test scripts/tests/build_guest_open_sdk.test.ts
-          bun test scripts/tests/package_registry.test.ts -t "official SDK packages deterministically"
-
-      - name: Run SDK JS package and toolchain suites
-        working-directory: pocket-source/sdk
-        env:
-          POCKET_WEB_RUNTIME: ${{ github.workspace }}/pocket-source/sdk/.pocket-build/web-engine/pocket-web.js
-          POCKET_WEB_ENGINE: ${{ github.workspace }}/pocket-source/sdk/.pocket-build/web-engine/pocketjs.wasm
-          POCKET_SOURCE_BUILD: "1"
-          POCKET_BYTECODE_BIN: ${{ github.workspace }}/pocket-source/sdk/native/target/release/pocketjs_bytecode
-          POCKET_NATIVE_PROBE: ${{ github.workspace }}/pocket-source/sdk/native/target/release/pocket_probe
-          POCKET_REQUIRE_REAL: "1"
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Run SDK JS package and toolchain suites failed" >&3' ERR
-          exec >/dev/null 2>&1
-          bun scripts/test_js.ts \
-            packages/pocket_ui/test \
-            packages/pocket_vn/test \
-            packages/pocket_spine/test \
-            packages/pocket_live2d/test \
-            packages/pocket_diagnostics/test \
-            packages/pocket_cos/test \
-            packages/pocket_cloudflare/test \
-            tests \
-            scripts/tests \
-            editor/test/preview_text_transform.test.ts \
-            editor/test/preview_recording_host_fonts.test.ts \
-            editor/test/preview_failure.test.ts \
-            editor/test/preview_host_adapter.test.ts \
-            editor/test/preview_http_async.test.ts \
-            editor/test/preview_system_request_pending.test.ts \
-            editor/test/preview_root_storage_startup.test.ts \
-            editor/test/preview_idle_mini_app.test.ts \
-            editor/test/preview_storage.test.ts \
-            editor/test/cloudflare_and_packages_studio.test.ts
-
-      - name: Run Showcase guest compilation, ablation, and native probe suites
-        working-directory: pocket-source
-        env:
-          POCKET_WEB_RUNTIME: ${{ github.workspace }}/pocket-source/sdk/.pocket-build/web-engine/pocket-web.js
-          POCKET_WEB_ENGINE: ${{ github.workspace }}/pocket-source/sdk/.pocket-build/web-engine/pocketjs.wasm
-          POCKET_SOURCE_BUILD: "1"
-          POCKET_BYTECODE_BIN: ${{ github.workspace }}/pocket-source/sdk/native/target/release/pocketjs_bytecode
-          POCKET_NATIVE_PROBE: ${{ github.workspace }}/pocket-source/sdk/native/target/release/pocket_probe
-          POCKET_REQUIRE_REAL: "1"
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Run Showcase guest compilation, ablation, and native probe suites failed" >&3' ERR
-          exec >/dev/null 2>&1
-          bash demo/js/scripts/test_guest.sh
-
-      - *write_safe_summary
-
-      - *cleanup_source
-
-  flutter-host-fonts-minimum-sdk:
-    name: flutter-host-fonts-dart-3.9.2
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.run_draw_list_benchmark && !inputs.run_visual_regression
-    runs-on: ubuntu-24.04
-    environment: pocket-source-ci
-    steps:
-      - *validate_source_inputs
-
-      - *checkout_source
-
-      - *verify_source_ancestry
-
-      - uses: subosito/flutter-action@v2
-        with:
-          flutter-version: '3.35.7'
-          channel: stable
-          cache: false
-
-      - name: Compile and test font callbacks on the minimum Dart SDK
-        working-directory: pocket-source/sdk/packages/pocket_flutter
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Compile and test font callbacks on the minimum Dart SDK failed" >&3' ERR
-          exec >/dev/null 2>&1
-          flutter pub get
-          flutter test test/pocket_host_fonts_test.dart
-
-      - *write_safe_summary
-
-      - *cleanup_source
-
-  flutter-open-platform-host:
-    name: flutter-open-platform-host
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.run_draw_list_benchmark && !inputs.run_visual_regression
-    runs-on: ubuntu-24.04
-    environment: pocket-source-ci
-    steps:
-      - *validate_source_inputs
-
-      - *checkout_source
-
-      - *verify_source_ancestry
-
-      - name: Check SDK signed catalog tests availability
-        id: catalog-tests-check
-        working-directory: pocket-source
-        run: |
-          if [[ -f sdk/packages/pocket_system/test/system_host_platform_catalog_test.dart && -f sdk/packages/pocket_system/test/system_host_platform_catalog_coverage_test.dart ]]; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-            echo "SKIP: SDK signed catalog tests not present in pinned source"
-            printf -- '- **Open platform host signed catalog suite**: SKIP\n' >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-      - if: steps.catalog-tests-check.outputs.present == 'true'
-        uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          flutter-version-file: pocket-source/.fvmrc
-          cache: false
-
-      - name: Verify SDK signed catalog tests
-        if: steps.catalog-tests-check.outputs.present == 'true'
-        working-directory: pocket-source/sdk/packages/pocket_system
-        run: |
-          exec 3>&1
-          exec >/dev/null 2>&1
-          tests=(test/system_host_platform_catalog_test.dart test/system_host_platform_catalog_coverage_test.dart)
-          if [[ -f test/pocket_open_platform_host_test.dart ]]; then
-            tests+=(test/pocket_open_platform_host_test.dart)
-          fi
-          if flutter pub get --enforce-lockfile && flutter test --no-pub "${tests[@]}"; then
-            echo "PASS: ${tests[*]}" >&3
-            printf -- '- **Open platform host signed catalog suite**: PASS\n' >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "::error::FAIL: ${tests[*]}" >&3
-            printf -- '- **Open platform host signed catalog suite**: FAIL\n' >> "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi
-
-      - *write_safe_summary
-
-      - *cleanup_source
-
-  flutter-sdk-and-demo:
-    name: flutter-sdk-and-demo
-    runs-on: ubuntu-24.04
-    needs: js-sdk-and-guest
-    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.run_draw_list_benchmark && !inputs.run_visual_regression && !cancelled() && needs.js-sdk-and-guest.result != 'cancelled' }}
-    environment: pocket-source-ci
-    steps:
-      - *validate_source_inputs
-
-      - *checkout_source
-
-      - *verify_source_ancestry
-
-      - uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          flutter-version-file: pocket-source/.fvmrc
-          cache: false
-
-      - name: Analyze and test pocket_services
-        working-directory: pocket-source/sdk/packages/pocket_services
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Analyze and test pocket_services failed" >&3' ERR
-          exec >/dev/null 2>&1
-          flutter pub get --enforce-lockfile
-          flutter analyze --no-fatal-infos lib test
-          flutter test
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: "1.3.9"
-
-      - name: Install rsvg-convert & generate SVG fidelity fixtures
-        working-directory: pocket-source
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Install rsvg-convert & generate SVG fidelity fixtures failed" >&3' ERR
-          exec >/dev/null 2>&1
-          sudo apt-get update && sudo apt-get install -y librsvg2-bin
-          bun sdk/scripts/svg_fidelity_check.ts --emit-fixtures /tmp/svg-fidelity-fixtures.json
-
-      - name: Analyze and test pocket_flutter
-        working-directory: pocket-source/sdk/packages/pocket_flutter
-        env:
-          POCKET_SVG_FIDELITY_FIXTURES: /tmp/svg-fidelity-fixtures.json
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Analyze and test pocket_flutter failed" >&3' ERR
-          exec >/dev/null 2>&1
-          flutter pub get --enforce-lockfile
-          flutter analyze --no-fatal-infos lib test
-          flutter test
-
-      - name: Analyze and test sdk root package
-        working-directory: pocket-source/sdk
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Analyze and test sdk root package failed" >&3' ERR
-          exec >/dev/null 2>&1
-          flutter pub get --enforce-lockfile
-          flutter analyze --no-fatal-infos lib test
-          flutter test
-
-      - name: Verify pocket_system back-edge regression suite
-        working-directory: pocket-source/sdk/packages/pocket_system
-        run: |
-          if [[ ! -f test/pocket_back_edge_regression_test.dart ]]; then
-            echo "SKIP: test/pocket_back_edge_regression_test.dart not present in pinned source"
-            printf -- '- **pocket_system back-edge regression suite**: SKIP\n' >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          exec 3>&1
-          exec >/dev/null 2>&1
-          if flutter pub get --enforce-lockfile && flutter test --no-pub test/pocket_back_edge_regression_test.dart; then
-            echo "PASS: test/pocket_back_edge_regression_test.dart" >&3
-            printf -- '- **pocket_system back-edge regression suite**: PASS\n' >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "::error::FAIL: test/pocket_back_edge_regression_test.dart" >&3
-            printf -- '- **pocket_system back-edge regression suite**: FAIL\n' >> "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi
-
-      - name: Analyze and test Showcase demo Flutter host
-        working-directory: pocket-source/demo
-        env:
-          POCKET_REQUIRE_REAL: "1"
-        run: |
-          exec 3>&1
-          phase="init"
-          trap 'echo "::error::Analyze and test Showcase demo Flutter host failed (phase=${phase:-unknown})" >&3' ERR
-          exec >/dev/null 2>&1
-          phase="pub_get"
-          flutter pub get --enforce-lockfile
-          phase="analyze"
-          if ! flutter analyze --no-fatal-infos lib test >/tmp/demo-analyze.log 2>&1; then
-            grep -oE '(error|warning) • [^•]+ • [a-z0-9_]+' /tmp/demo-analyze.log | sed -E 's/(error|warning) • .* • ([a-z0-9_]+)/\1:\2/' | sort | uniq -c | head -n 10 >&3 || true
-            rm -f /tmp/demo-analyze.log
-            false
-          fi
-          rm -f /tmp/demo-analyze.log
-          phase="test"
-          flutter test
-
-      - *write_safe_summary
-
-      - *cleanup_source
-
-  rust-and-js-vector-bench:
-    name: Rust & JS Vector Benchmark
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.run_draw_list_benchmark && !inputs.run_visual_regression && inputs.run_vector_benchmarks
-    runs-on: ubuntu-24.04
-    environment: pocket-source-ci
-    steps:
-      - *validate_source_inputs
-
-      - *checkout_source
-
-      - *verify_source_ancestry
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: "24"
-          package-manager-cache: false
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: "1.3.9"
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: "1.98.1"
-          components: clippy
-
-      - name: Install system dependencies
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Install system dependencies failed" >&3' ERR
-          exec >/dev/null 2>&1
-          sudo apt-get update && sudo apt-get install -y patch
-
-      - name: Prepare upstream & install JS dependencies
-        working-directory: pocket-source/sdk
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Prepare upstream & install JS dependencies failed" >&3' ERR
-          exec >/dev/null 2>&1
-          python3 scripts/prepare_upstream.py
-          bun install --frozen-lockfile --cwd .cache/pocketjs
-          npm install --ignore-scripts --legacy-peer-deps --no-audit --no-fund
-
-      - name: Run static checks & Rust vector unit tests
-        working-directory: pocket-source
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Run static checks & Rust vector unit tests failed" >&3' ERR
-          exec >/dev/null 2>&1
-          python3 sdk/scripts/check_architecture.py
-          python3 sdk/scripts/check_api_docs.py
-          node --check sdk/editor/client/preview.js
-          cargo clippy --locked --manifest-path sdk/native/Cargo.toml --all-targets
-          cargo test --locked --manifest-path sdk/native/Cargo.toml --lib vector
-          cargo test --locked --manifest-path sdk/native/Cargo.toml -p pocketjs-core --lib vector
-          cargo test --locked --manifest-path sdk/native/Cargo.toml -p pocket-draw-ops
-          cargo test --locked --manifest-path sdk/native/Cargo.toml -p pocket-present --lib
-          cargo test --locked --manifest-path sdk/native/Cargo.toml -p pocket-raster --lib
-
-      - name: Build release pocket_probe and pocketjs_bytecode
-        working-directory: pocket-source
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Build release pocket_probe and pocketjs_bytecode failed" >&3' ERR
-          exec >/dev/null 2>&1
-          cargo build --locked --release --manifest-path sdk/native/Cargo.toml --bin pocket_probe --bin pocketjs_bytecode
-
-      - name: Run SVG & PVEC unit + native E2E tests
-        working-directory: pocket-source
-        env:
-          POCKET_SOURCE_BUILD: "1"
-          POCKET_NATIVE_PROBE: ${{ github.workspace }}/pocket-source/sdk/native/target/release/pocket_probe
-          POCKET_BYTECODE_BIN: ${{ github.workspace }}/pocket-source/sdk/native/target/release/pocketjs_bytecode
-          POCKET_COMPILER_PATH: ${{ github.workspace }}/pocket-source/sdk/.cache/pocketjs/tools/build.ts
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Run SVG & PVEC unit + native E2E tests failed" >&3' ERR
-          exec >/dev/null 2>&1
-          bun test sdk/scripts/tests/svg_vector.test.ts
-
-      - name: Run SVG & PVEC benchmark suite
-        working-directory: pocket-source
-        env:
-          POCKET_SOURCE_BUILD: "1"
-          POCKET_NATIVE_PROBE: ${{ github.workspace }}/pocket-source/sdk/native/target/release/pocket_probe
-          POCKET_BYTECODE_BIN: ${{ github.workspace }}/pocket-source/sdk/native/target/release/pocketjs_bytecode
-          POCKET_COMPILER_PATH: ${{ github.workspace }}/pocket-source/sdk/.cache/pocketjs/tools/build.ts
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Run SVG & PVEC benchmark suite failed" >&3' ERR
-          exec >/dev/null 2>&1
-          bun sdk/scripts/benchmarks/svg_vector_bench.ts
-
-      - *write_safe_summary
-
-      - *cleanup_source
-
-  flutter-vector-bench:
-    name: Flutter Vector Rasterizer Benchmark
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.run_draw_list_benchmark && !inputs.run_visual_regression && inputs.run_vector_benchmarks
-    runs-on: ubuntu-24.04
-    environment: pocket-source-ci
-    steps:
-      - *validate_source_inputs
-
-      - *checkout_source
-
-      - *verify_source_ancestry
-
-      - name: Setup Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          flutter-version-file: pocket-source/.fvmrc
-          cache: false
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: "1.3.9"
-
-      - name: Install rsvg-convert & generate SVG fidelity fixtures
-        working-directory: pocket-source
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Install rsvg-convert & generate SVG fidelity fixtures failed" >&3' ERR
-          exec >/dev/null 2>&1
-          sudo apt-get update && sudo apt-get install -y librsvg2-bin
-          bun sdk/scripts/svg_fidelity_check.ts --emit-fixtures /tmp/svg-fidelity-fixtures.json
-
-      - name: Run Flutter pub get, analyze, fidelity gate, and vector benchmark
-        working-directory: pocket-source/sdk/packages/pocket_flutter
-        env:
-          POCKET_SVG_FIDELITY_FIXTURES: /tmp/svg-fidelity-fixtures.json
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Run Flutter pub get, analyze, fidelity gate, and vector benchmark failed" >&3' ERR
-          exec >/dev/null 2>&1
-          set -o pipefail
-          flutter pub get --enforce-lockfile
-          flutter analyze --no-fatal-infos lib test
-          flutter test test/pocket_vector_benchmark_test.dart test/pocket_vector_fidelity_test.dart --reporter expanded
-
-      - *write_safe_summary
-
-      - *cleanup_source
-
-  visual-regression:
-    name: visual-regression
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (!inputs.run_draw_list_benchmark || inputs.run_visual_regression)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    environment: pocket-source-ci
-    steps:
-      - name: Checkout workflow pixel comparison script
-        uses: actions/checkout@v7
-        with:
-          sparse-checkout: .github/scripts
-          persist-credentials: false
-
-      - *validate_source_inputs
-
-      - *checkout_source
-
-      - *verify_source_ancestry
-
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.3.9
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.98.1
-
-      - uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          flutter-version-file: pocket-source/.fvmrc
-          cache: false
-
-      - name: Install patch, Pillow, and prepare the pinned PocketJS engine
-        working-directory: pocket-source/sdk
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Install patch, Pillow, and prepare the pinned PocketJS engine failed" >&3' ERR
-          exec >/dev/null 2>&1
-          sudo apt-get update
-          sudo apt-get install -y patch python3-pil
-          python3 scripts/prepare_upstream.py
-          bun install --frozen-lockfile --cwd .cache/pocketjs
-
-      - name: Build native FFI runtime library, bytecode compiler, and native probe
-        working-directory: pocket-source
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Build native FFI runtime library, bytecode compiler, and native probe failed" >&3' ERR
-          exec >/dev/null 2>&1
-          cargo_bins=(--lib --bin pocketjs_bytecode)
-          if grep -qF '"screenshot"' sdk/native/src/bin/pocket_probe.rs 2>/dev/null; then
-            cargo_bins+=(--bin pocket_probe)
-          fi
-          cargo build --locked --manifest-path sdk/native/Cargo.toml "${cargo_bins[@]}"
-          [[ -f sdk/native/target/debug/libpocket_flutter.so ]]
-          [[ -x sdk/native/target/debug/pocketjs_bytecode ]]
-
-      - name: Run Flutter background FFI visual regression
-        working-directory: pocket-source/sdk/packages/pocket_flutter
-        env:
-          POCKET_REQUIRE_REAL: "1"
-          POCKET_NATIVE_LIBRARY: ${{ github.workspace }}/pocket-source/sdk/native/target/debug/libpocket_flutter.so
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Run Flutter background FFI visual regression failed" >&3' ERR
-          log="$(mktemp)"
-          trap 'rm -f "$log"' EXIT
-          exec >/dev/null 2>&1
-          [[ -f "$POCKET_NATIVE_LIBRARY" ]]
-          flutter pub get --enforce-lockfile
-          test_status=0
-          flutter test --reporter json test/pocket_view_background_ffi_test.dart >"$log" || test_status=$?
-          python3 - "$log" >&3 <<'PY'
-          import json
-          import sys
-
-          passed = skipped = failed = 0
-          with open(sys.argv[1], encoding="utf-8", errors="replace") as events:
-              for line in events:
-                  try:
-                      event = json.loads(line)
-                  except json.JSONDecodeError:
-                      continue
-                  if not isinstance(event, dict) or event.get("type") != "testDone" or event.get("hidden"):
-                      continue
-                  if event.get("skipped"):
-                      skipped += 1
-                  elif event.get("result") == "success":
-                      passed += 1
-                  else:
-                      failed += 1
-          print(f"Visual regression: {passed} passed, {skipped} skipped, {failed} failed")
-          sys.exit(not (passed > 0 and skipped == 0 and failed == 0))
-          PY
-          [[ "$test_status" == 0 ]]
-
-      - name: Compare baseline and candidate Showcase page screenshots
-        working-directory: ${{ github.workspace }}
+      - name: Encrypt the verified tarball for private release
         env:
           SOURCE_SHA: ${{ inputs.source_sha }}
-          VISUAL_BASELINE_SHA: ${{ inputs.visual_baseline_sha }}
-          RUN_VISUAL_REGRESSION: ${{ inputs.run_visual_regression }}
         run: |
-          exec 3>&1
-          set -E
-          stage="initialize screenshot comparison"
-          trap 'rc=$?; printf "::error::%s failed (exit %s)\n" "$stage" "$rc" >&3' ERR
-          candidate_tree="$GITHUB_WORKSPACE/pocket-source"
-          baseline_tree="$GITHUB_WORKSPACE/pocket-source-baseline"
-          capture_rel="demo/test/pocket_page_visual_capture_test.dart"
-          candidate_out="$GITHUB_WORKSPACE/pocket-visual-candidate"
-          baseline_out="$GITHUB_WORKSPACE/pocket-visual-baseline"
-          candidate_native_out="$GITHUB_WORKSPACE/pocket-visual-native-candidate"
-          baseline_native_out="$GITHUB_WORKSPACE/pocket-visual-native-baseline"
-          report_dir="$GITHUB_WORKSPACE/pocket-visual-report"
-          cand_log="$(mktemp)"
-          base_log="$(mktemp)"
-          diff_log="$(mktemp)"
-          native_diff_log="$(mktemp)"
-          native_cap_log="$(mktemp)"
-          build_log="$(mktemp)"
-          cleanup_visual() {
-            rm -f "$cand_log" "$base_log" "$diff_log" "$native_diff_log" "$native_cap_log" "$build_log"
-            git -C "$candidate_tree" worktree remove --force "$baseline_tree" >/dev/null 2>&1 || true
-            rm -rf "$baseline_tree" "$candidate_out" "$baseline_out" "$candidate_native_out" "$baseline_native_out"
-          }
-          trap cleanup_visual EXIT
-          if [[ ! -f "$candidate_tree/$capture_rel" ]]; then
-            if [[ "$RUN_VISUAL_REGRESSION" == true || -n "$VISUAL_BASELINE_SHA" ]]; then
-              echo "::error::Candidate revision is missing $capture_rel required for page screenshot visual regression" >&3
-              exit 1
-            fi
-            echo "Page screenshot capture harness absent in candidate revision; preserving mini FFI visual check only" >&3
-            exit 0
-          fi
-          exec >/dev/null 2>&1
-          candidate_sha="${SOURCE_SHA,,}"
-          if [[ -n "$VISUAL_BASELINE_SHA" ]]; then
-            baseline_sha="${VISUAL_BASELINE_SHA,,}"
-          else
-            merge_base="$(git -C "$candidate_tree" merge-base "$candidate_sha" refs/remotes/origin/main)"
-            if [[ "$merge_base" != "$candidate_sha" ]]; then
-              baseline_sha="$merge_base"
-            else
-              baseline_sha="$(git -C "$candidate_tree" rev-parse --verify "${candidate_sha}^1")"
-            fi
-          fi
-          [[ "$baseline_sha" =~ ^[0-9a-f]{40}$ ]]
-          git -C "$candidate_tree" merge-base --is-ancestor "$baseline_sha" refs/remotes/origin/main
-
-          rebuild_guest=true
-          if git -C "$candidate_tree" diff --quiet "$baseline_sha" "$candidate_sha" -- \
-            demo/js demo/assets sdk \
-            ':(exclude)sdk/docs/**' ':(exclude)sdk/native/src/**' \
-            ':(exclude)sdk/packages/pocket_flutter/lib/**' &&
-            git -C "$candidate_tree" diff --quiet "$baseline_sha" "$candidate_sha" -- sdk/native/src/bin; then
-            rebuild_guest=false
-            echo "Guest sources and packaged assets match. Testing both independently built hosts with the same committed guest." >&3
-          fi
-
-          build_and_capture() {
-            local tree="$1"
-            local out_dir="$2"
-            local json_log="$3"
-            local label="$4"
-            stage="$label: prepare pinned engine"
-            if [[ ! -d "$tree/sdk/.cache/pocketjs/node_modules" ]]; then
-              (cd "$tree/sdk" && python3 scripts/prepare_upstream.py && bun install --frozen-lockfile --cwd .cache/pocketjs)
-            fi
-            stage="$label: build native host and bytecode compiler"
-            local need_probe=false
-            if grep -qF '"screenshot"' "$tree/sdk/native/src/bin/pocket_probe.rs" 2>/dev/null; then
-              need_probe=true
-            fi
-            if [[ ! -f "$tree/sdk/native/target/debug/libpocket_flutter.so" || ! -x "$tree/sdk/native/target/debug/pocketjs_bytecode" || ( "$need_probe" == true && ! -x "$tree/sdk/native/target/debug/pocket_probe" ) ]]; then
-              local cargo_bins=(--lib --bin pocketjs_bytecode)
-              if [[ "$need_probe" == true ]]; then
-                cargo_bins+=(--bin pocket_probe)
-              fi
-              (cd "$tree" && cargo build --locked --manifest-path sdk/native/Cargo.toml "${cargo_bins[@]}")
-            fi
-            [[ -f "$tree/sdk/native/target/debug/libpocket_flutter.so" ]]
-            [[ -x "$tree/sdk/native/target/debug/pocketjs_bytecode" ]]
-            if [[ "$rebuild_guest" == true ]]; then
-              local workbench="demo/js/apps/live2d-workbench"
-              if [[ "$label" == baseline ]] &&
-                git -C "$tree" ls-files --error-unmatch -- "$workbench"/{preview,run,stage}.ts; then
-                stage="$label: isolate historical host-only Workbench scripts"
-                mkdir -p "$tree/$workbench/scripts"
-                local script
-                for script in preview run stage; do
-                  [[ ! -e "$tree/$workbench/scripts/$script.ts" ]]
-                  mv "$tree/$workbench/$script.ts" "$tree/$workbench/scripts/$script.ts"
-                done
-                echo "Building the historical Guest with host-only Workbench scripts outside the guest scan." >&3
-              fi
-              stage="$label: install SDK and Showcase JS dependencies"
-              (cd "$tree/sdk" && npm install --ignore-scripts --legacy-peer-deps --no-audit --no-fund)
-              (cd "$tree/demo/js" && bun install --ignore-scripts)
-              stage="$label: rebuild Showcase guest"
-              if ! (
-                cd "$tree/demo/js" &&
-                POCKET_SOURCE_BUILD=1 \
-                POCKET_COMPILER_PATH="$tree/sdk/.cache/pocketjs/tools/build.ts" \
-                POCKET_BYTECODE_BIN="$tree/sdk/native/target/debug/pocketjs_bytecode" \
-                bun "$tree/sdk/scripts/build_guest.ts" --project-root="$tree/demo/js" --copy-assets-to="$tree/demo/assets"
-              ) >"$build_log" 2>&1; then
-                if grep -qF 'PocketJS build: pass 2 bundling failed' "$build_log"; then
-                  stage="$stage (bundle resolution)"
-                elif grep -qF 'class literal(s) do not compile' "$build_log"; then
-                  stage="$stage (style validation)"
-                elif grep -qF 'build_guest: compiler=' "$build_log"; then
-                  stage="$stage (compiler execution or asset staging)"
-                elif grep -qF 'disallowed browser DOM/HTML constructs' "$build_log"; then
-                  stage="$stage (guest framework conventions)"
-                  for rule in 'disallowed .* import' 'HTML/DOM JSX tag' 'browser DOM/history/storage global' 'non-translate' 'capability .*not declared' 'Invalid JSON' 'direct text-input'; do
-                    if grep -Eqi "\\[pocket-agent-hint\\] \\[error\\].*$rule" "$build_log"; then
-                      printf 'Guest conventions matched rule: %s\n' "$rule" >&3
-                    fi
-                  done
-                elif grep -qE 'Cannot find (module|package)|Could not resolve|ERR_MODULE_NOT_FOUND' "$build_log"; then
-                  stage="$stage (build tool dependency resolution)"
-                elif grep -qE 'invalid (JSON|VN|collections|inventory)|missing model file|unknown background' "$build_log"; then
-                  stage="$stage (guest manifest or asset validation)"
-                elif grep -qE 'pinned (PocketJS compiler|JSX transformer)' "$build_log"; then
-                  stage="$stage (pinned compiler unavailable)"
-                else
-                  stage="$stage (unclassified before compiler invocation)"
-                fi
-                return 1
-              fi
-            fi
-            rm -rf "$out_dir"
-            mkdir -p "$out_dir"
-            stage="$label: resolve pinned Flutter dependencies"
-            (cd "$tree/demo" && flutter pub get --enforce-lockfile)
-            stage="$label: capture actual Flutter pages"
-            local status=0
-            local page
-            local pages=(Home)
-            if grep -qF 'headless Showcase captures Gallery' "$tree/$capture_rel"; then
-              pages+=(Gallery)
-            fi
-            if grep -qF 'headless Showcase captures Settings' "$tree/$capture_rel"; then
-              pages+=(Settings)
-            fi
-            for page in "${pages[@]}"; do
-              (
-                cd "$tree/demo" &&
-                POCKET_REQUIRE_REAL=1 \
-                POCKET_NATIVE_LIBRARY="$tree/sdk/native/target/debug/libpocket_flutter.so" \
-                POCKET_VISUAL_OUTPUT_DIR="$out_dir" \
-                flutter test --no-pub --reporter json --plain-name "headless Showcase captures $page" test/pocket_page_visual_capture_test.dart
-              ) >>"$json_log" 2>&1 || status=$?
-              [[ "$status" == 0 ]] || break
-            done
-            python3 - "$json_log" "$label" >&3 <<'PY'
-          import json
-          import sys
-
-          passed = skipped = failed = 0
-          checkpoint = "test setup"
-          markers = {
-              "POCKET_VISUAL_START": "asset load",
-              "POCKET_VISUAL_ASSETS": "guest mount",
-              "POCKET_VISUAL_MOUNTED": "guest startup",
-              "POCKET_VISUAL_HOME": "Home PNG",
-              "POCKET_VISUAL_HOME_PNG": "Gallery navigation",
-              "POCKET_VISUAL_GALLERY_START": "Gallery asset load",
-              "POCKET_VISUAL_GALLERY_MOUNTED": "Gallery guest startup",
-              "POCKET_VISUAL_GALLERY_TITLE": "Gallery PNG",
-              "POCKET_VISUAL_GALLERY": "Gallery PNG",
-              "POCKET_VISUAL_GALLERY_PNG": "Settings navigation",
-              "POCKET_VISUAL_SETTINGS_START": "Settings asset load",
-              "POCKET_VISUAL_SETTINGS_MOUNTED": "Settings guest startup",
-              "POCKET_VISUAL_SETTINGS_NAVIGATE": "Settings route load",
-              "POCKET_VISUAL_SETTINGS": "Settings PNG",
-              "POCKET_VISUAL_SETTINGS_PNG": "teardown",
-          }
-          categories = {
-              "Compilation failed": "Dart compilation",
-              "Failed to load": "test or asset load",
-              "Unable to load asset": "asset load",
-              "PocketView:": "PocketView",
-              "requires host-native fonts": "host fonts",
-              "runtimeAbi mismatch": "bytecode ABI",
-              "failed to start": "guest runtime startup",
-              "POCKET_VISUAL_RUNTIME_NATIVE": "native runtime error",
-              "POCKET_VISUAL_RUNTIME_ASSERTION": "Dart assertion",
-              "POCKET_VISUAL_RUNTIME_TYPE": "Dart type error",
-              "POCKET_VISUAL_RUNTIME_ARGUMENT": "Dart argument error",
-              "POCKET_VISUAL_RUNTIME_FORMAT": "Dart format error",
-              "POCKET_VISUAL_RUNTIME_FLUTTER": "Flutter framework error",
-              "POCKET_VISUAL_RUNTIME_OTHER": "other startup error",
-              "Failed to load dynamic library": "native library load",
-              "not a subtype of type": "Dart type mismatch",
-              "no such file or directory": "file unavailable",
-              "frame decode": "native frame decoding",
-              "bytecode validation": "bytecode validation",
-              "bytecode admission": "native bytecode admission",
-              "guest bytecode evaluate": "native bytecode evaluation",
-              "native budget": "native resource budget",
-              "frame binary encode": "native frame encoding",
-              "frame delta": "native frame delta",
-              "stack overflow": "native stack overflow",
-              "out of memory": "native allocation",
-              "ReferenceError": "guest reference error",
-              "InternalError": "guest internal error",
-              "did not paint": "expected page text",
-              "is still pending": "pending timer",
-              "debugNeedsPaint": "boundary paint pending",
-              "Null check operator used on a null value": "required value missing",
-              "MissingPluginException": "platform plugin unavailable",
-              "Bad state:": "invalid test or runtime state",
-              "Hit test": "pointer hit test",
-              "Test timed out": "test timeout",
-              "Failed assertion": "assertion",
-              "Expected:": "expectation",
-          }
-          diagnostics = set()
-          with open(sys.argv[1], encoding="utf-8", errors="replace") as events:
-              for line in events:
-                  diagnostics.update(category for key, category in categories.items() if key in line)
-                  try:
-                      event = json.loads(line)
-                  except json.JSONDecodeError:
-                      continue
-                  if not isinstance(event, dict):
-                      continue
-                  message = event.get("message")
-                  if event.get("type") == "print" and isinstance(message, str) and message.strip() in markers:
-                      checkpoint = markers[message.strip()]
-                  if event.get("type") != "testDone" or event.get("hidden"):
-                      continue
-                  if event.get("skipped"):
-                      skipped += 1
-                  elif event.get("result") == "success":
-                      passed += 1
-                  else:
-                      failed += 1
-          print(f"Showcase page capture ({sys.argv[2]}): {passed} passed, {skipped} skipped, {failed} failed")
-          if not passed or skipped or failed:
-              print(f"Capture checkpoint: {checkpoint}. Categories: {', '.join(sorted(diagnostics)) or 'unclassified'}")
-          sys.exit(not (passed > 0 and skipped == 0 and failed == 0))
-          PY
-            [[ "$status" == 0 ]]
-            for page in "${pages[@]}"; do
-              [[ -s "$out_dir/${page,,}.png" ]]
-            done
-          }
-
-          stage="prepare baseline worktree and shared capture fixture"
-          rm -rf "$baseline_tree"
-          git -C "$candidate_tree" worktree add --detach "$baseline_tree" "$baseline_sha"
-          mkdir -p "$(dirname "$baseline_tree/$capture_rel")"
-          cp "$candidate_tree/$capture_rel" "$baseline_tree/$capture_rel"
-
-          build_and_capture "$baseline_tree" "$baseline_out" "$base_log" "baseline"
-          build_and_capture "$candidate_tree" "$candidate_out" "$cand_log" "candidate"
-
-          rm -rf "$report_dir"
-          mkdir -p "$report_dir"
-          native_diff_status=0
-          if [[ -f "$candidate_tree/sdk/scripts/visual_acceptance.ts" ]]; then
-            if [[ ! -x "$baseline_tree/sdk/native/target/debug/pocket_probe" || ! -x "$candidate_tree/sdk/native/target/debug/pocket_probe" ]]; then
-              echo "Skipping native headless visual acceptance stage because baseline or candidate predates pocket_probe screenshot support." >&3
-            else
-              stage="capture native headless visual acceptance pages"
-              if [[ ! -d "$candidate_tree/sdk/node_modules" ]]; then
-                (cd "$candidate_tree/sdk" && npm install --ignore-scripts --legacy-peer-deps --no-audit --no-fund)
-              fi
-              rm -rf "$baseline_native_out" "$candidate_native_out"
-              if ! NODE_PATH="$candidate_tree/sdk/node_modules" \
-                bun "$candidate_tree/sdk/pocket.ts" verify-visual capture \
-                --preset=showcase \
-                --bytecode="$baseline_tree/demo/assets/app.qjbc" \
-                --pak="$baseline_tree/demo/assets/app.pak" \
-                --out="$baseline_native_out" \
-                --probe="$baseline_tree/sdk/native/target/debug/pocket_probe" \
-                --sdk-root="$candidate_tree/sdk" >"$native_cap_log" 2>&1; then
-                cat "$native_cap_log" >&3
-                return 1
-              fi
-              cat "$native_cap_log" >&3
-              if ! NODE_PATH="$candidate_tree/sdk/node_modules" \
-                bun "$candidate_tree/sdk/pocket.ts" verify-visual capture \
-                --preset=showcase \
-                --bytecode="$candidate_tree/demo/assets/app.qjbc" \
-                --pak="$candidate_tree/demo/assets/app.pak" \
-                --out="$candidate_native_out" \
-                --probe="$candidate_tree/sdk/native/target/debug/pocket_probe" \
-                --sdk-root="$candidate_tree/sdk" >"$native_cap_log" 2>&1; then
-                cat "$native_cap_log" >&3
-                return 1
-              fi
-              cat "$native_cap_log" >&3
-              stage="compare native headless visual acceptance pages"
-              NODE_PATH="$candidate_tree/sdk/node_modules" \
-                bun "$candidate_tree/sdk/pocket.ts" verify-visual compare \
-                "$baseline_native_out" "$candidate_native_out" \
-                --out="$report_dir/native" \
-                --required=home,gallery,settings,home-dark >"$native_diff_log" 2>&1 || native_diff_status=$?
-              cat "$native_diff_log" >&3
-              {
-                printf '### Native headless visual acceptance (`pocket_probe`)\n\n'
-                printf -- '- **Baseline SHA**: `%s`\n' "$baseline_sha"
-                printf -- '- **Candidate SHA**: `%s`\n\n' "$candidate_sha"
-                cat "$native_diff_log"
-                printf '\n'
-              } >> "$GITHUB_STEP_SUMMARY"
-            fi
-          fi
-
-          stage="report differences between Flutter Showcase screenshots"
-          diff_status=0
-          if [[ -f "$candidate_tree/sdk/scripts/visual_acceptance.ts" ]]; then
-            if [[ ! -d "$candidate_tree/sdk/node_modules" ]]; then
-              (cd "$candidate_tree/sdk" && npm install --ignore-scripts --legacy-peer-deps --no-audit --no-fund)
-            fi
-            NODE_PATH="$candidate_tree/sdk/node_modules" \
-              bun "$candidate_tree/sdk/pocket.ts" verify-visual compare \
-              "$baseline_out" "$candidate_out" \
-              --out="$report_dir/flutter" >"$diff_log" 2>&1 || diff_status=$?
-          else
-            /usr/bin/python3 "$GITHUB_WORKSPACE/.github/scripts/compare-pocket-page-pixels.py" "$baseline_out" "$candidate_out" >"$diff_log" 2>&1 || diff_status=$?
-          fi
-          cat "$diff_log" >&3
+          set -euo pipefail
+          umask 077
+          cd "$DK_HANDOFF"
+          openssl cms -encrypt -binary -aes256 -outform DER -in "$DK_PACKAGE_FILENAME" \
+            -out "$DK_PACKAGE_FILENAME.cms" recipient.pem
+          test -s "$DK_PACKAGE_FILENAME.cms"
+          digest="$(sha256sum "$DK_PACKAGE_FILENAME" | cut -d ' ' -f 1)"
+          rm -f "$DK_PACKAGE_FILENAME"
+          printf 'Tarball SHA-256: %s\n' "$digest"
           {
-            printf '### Showcase page visual regression (Flutter)\n\n'
-            printf -- '- **Baseline SHA**: `%s`\n' "$baseline_sha"
-            printf -- '- **Candidate SHA**: `%s`\n\n' "$candidate_sha"
-            cat "$diff_log"
-            printf '\n'
+            printf '### dk-deployment package verified\n\n'
+            printf 'Pocket source commit `%s`\n\n' "$SOURCE_SHA"
+            printf 'Tarball `%s`\n\n' "$DK_PACKAGE_FILENAME"
+            printf 'SHA-256 `%s`\n' "$digest"
           } >> "$GITHUB_STEP_SUMMARY"
-          [[ "$native_diff_status" == 0 && "$diff_status" == 0 ]]
 
-      - name: Upload visual regression diff report on failure
-        if: failure()
+      - name: Upload encrypted handoff only
         uses: actions/upload-artifact@v7
         with:
-          name: pocket-visual-report
-          path: pocket-visual-report
-          if-no-files-found: ignore
-          retention-days: 3
+          name: dk-deployment-encrypted
+          path: ${{ runner.temp }}/dk-deployment-handoff/${{ env.DK_PACKAGE_FILENAME }}.cms
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
 
-      - *write_safe_summary
-
-      - *cleanup_source
-
-  retained-draw-list-acceptance:
-    name: retained-draw-list-acceptance
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.run_draw_list_benchmark
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    environment: pocket-source-ci
-    steps:
-      - *validate_source_inputs
-
-      - *checkout_source
-
-      - *verify_source_ancestry
-
-      - name: Verify repository architecture contracts
-        working-directory: pocket-source
+      - name: Encrypt private build diagnostics on failure
+        if: failure() && env.DK_HANDOFF != ''
+        id: diagnostics
         run: |
-          exec 3>&1
-          trap 'echo "::error::Verify repository architecture contracts failed" >&3' ERR
-          exec >/dev/null 2>&1
-          python3 sdk/scripts/check_architecture.py
-          python3 sdk/scripts/check_api_docs.py
+          set -euo pipefail
+          umask 077
+          cd "$DK_HANDOFF"
+          files=()
+          for log in tests.log pack.log install.log smoke.log; do
+            [[ ! -f "$log" ]] || files+=("$log")
+          done
+          (( ${#files[@]} > 0 )) || exit 0
+          tar -czf - "${files[@]}" | openssl cms -encrypt -binary -aes256 -outform DER \
+            -out diagnostics.tar.gz.cms recipient.pem
+          printf 'available=true\n' >> "$GITHUB_OUTPUT"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Upload encrypted build diagnostics
+        if: failure() && steps.diagnostics.outputs.available == 'true'
+        uses: actions/upload-artifact@v7
         with:
-          toolchain: 1.98.1
+          name: dk-deployment-encrypted-diagnostics
+          path: ${{ runner.temp }}/dk-deployment-handoff/diagnostics.tar.gz.cms
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
 
-      - name: Install patch and prepare the pinned PocketJS engine
-        working-directory: pocket-source/sdk
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Install patch and prepare the pinned PocketJS engine failed" >&3' ERR
-          exec >/dev/null 2>&1
-          sudo apt-get update
-          sudo apt-get install -y patch
-          python3 scripts/prepare_upstream.py
-
-      - name: Run native library regressions
-        id: native-regressions
-        working-directory: pocket-source
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Run native library regressions failed" >&3' ERR
-          log="$(mktemp)"
-          trap 'rm -f "$log"' EXIT
-          exec >/dev/null 2>&1
-          cargo test --locked --manifest-path sdk/native/Cargo.toml --lib >"$log" 2>&1
-          summary_line="$(grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed; [0-9]+ ignored; [0-9]+ measured; [0-9]+ filtered out; finished in [0-9]+\.[0-9]+s$' "$log" | tail -n 1)"
-          [[ "$summary_line" =~ ^test\ result:\ ok\.\ ([1-9][0-9]*)\ passed\;\ 0\ failed\;\ ([0-9]+)\ ignored\;\ ([0-9]+)\ measured\;\ ([0-9]+)\ filtered\ out\;\ finished\ in\ ([0-9]+\.[0-9]+s)$ ]]
-          printf 'Native library suite: %s passed, 0 failed, %s ignored, %s filtered out (%s)\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[4]}" "${BASH_REMATCH[5]}" >&3
-
-      - name: Verify DrawList reuse with the release runtime
-        if: success() || steps.native-regressions.conclusion == 'failure'
-        working-directory: pocket-source
-        env:
-          SOURCE_SHA: ${{ inputs.source_sha }}
-        run: |
-          exec 3>&1
-          trap 'echo "::error::Verify DrawList reuse with the release runtime failed" >&3' ERR
-          log="$(mktemp)"
-          trap 'rm -f "$log"' EXIT
-          exec >/dev/null 2>&1
-          [[ "$SOURCE_SHA" =~ ^[0-9a-fA-F]{40}$ ]]
-          cargo test --locked --release --manifest-path sdk/native/Cargo.toml --lib retained_draw_list -- --nocapture >"$log" 2>&1
-          summary_line="$(grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed; [0-9]+ ignored; [0-9]+ measured; [0-9]+ filtered out; finished in [0-9]+\.[0-9]+s$' "$log" | tail -n 1)"
-          [[ "$summary_line" =~ ^test\ result:\ ok\.\ ([1-9][0-9]*)\ passed\;\ 0\ failed\;\ ([0-9]+)\ ignored\;\ ([0-9]+)\ measured\;\ ([0-9]+)\ filtered\ out\;\ finished\ in\ ([0-9]+\.[0-9]+s)$ ]]
-          passed="${BASH_REMATCH[1]}"
-          ignored="${BASH_REMATCH[2]}"
-          filtered="${BASH_REMATCH[4]}"
-          elapsed="${BASH_REMATCH[5]}"
-          ablation_line="$(grep -E '^DrawList ablation: [1-9][0-9]* reused vs [1-9][0-9]* regenerated frames, [0-9]+ vs [0-9]+ µs total$' "$log" | tail -n 1)"
-          [[ "$ablation_line" =~ ^DrawList\ ablation:\ ([1-9][0-9]*)\ reused\ vs\ ([1-9][0-9]*)\ regenerated\ frames,\ ([0-9]+)\ vs\ ([0-9]+)\ µs\ total$ ]]
-          reused_frames="${BASH_REMATCH[1]}"
-          regenerated_frames="${BASH_REMATCH[2]}"
-          reused_us="${BASH_REMATCH[3]}"
-          regenerated_us="${BASH_REMATCH[4]}"
-          printf 'Retained draw-list suite: %s passed, 0 failed, %s ignored, %s filtered out (%s)\n' "$passed" "$ignored" "$filtered" "$elapsed" >&3
-          printf 'DrawList ablation: %s reused vs %s regenerated frames, %s vs %s µs total\n' "$reused_frames" "$regenerated_frames" "$reused_us" "$regenerated_us" >&3
-          {
-            printf '### DrawList reuse acceptance\n\nPocket source `%s`\n\n' "${SOURCE_SHA,,}"
-            printf '    test result: ok. %s passed; 0 failed; %s ignored; 0 measured; %s filtered out; finished in %s\n' "$passed" "$ignored" "$filtered" "$elapsed"
-            printf '    DrawList ablation: %s reused vs %s regenerated frames, %s vs %s µs total\n' "$reused_frames" "$regenerated_frames" "$reused_us" "$regenerated_us"
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - *write_safe_summary
-
-      - *cleanup_source
+      - name: Remove private checkout and working files
+        if: always()
+        run: rm -rf "$GITHUB_WORKSPACE/pocket-source" "$RUNNER_TEMP/dk-deployment-handoff"
