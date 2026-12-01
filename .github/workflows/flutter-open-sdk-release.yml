@@ -168,12 +168,12 @@ jobs:
           stage="cargo_fetch"
           cargo fetch --locked --manifest-path sdk/native/Cargo.toml
           stage="build_android"
-          prefix_cflags="-ffile-prefix-map=$GITHUB_WORKSPACE=/pocket -ffile-prefix-map=$HOME=/pocket -fmacro-prefix-map=$GITHUB_WORKSPACE=/pocket -fmacro-prefix-map=$HOME=/pocket"
+          prefix_cflags="-ffile-prefix-map=/home/runner=/pocket -ffile-prefix-map=$HOME=/pocket -ffile-prefix-map=$GITHUB_WORKSPACE=/pocket -ffile-prefix-map=$GITHUB_WORKSPACE/pocket-source=/pocket -fmacro-prefix-map=/home/runner=/pocket -fmacro-prefix-map=$HOME=/pocket -fmacro-prefix-map=$GITHUB_WORKSPACE=/pocket -fmacro-prefix-map=$GITHUB_WORKSPACE/pocket-source=/pocket"
           export CFLAGS="$prefix_cflags"
           export CFLAGS_aarch64_linux_android="$prefix_cflags"
           export CXXFLAGS="$prefix_cflags"
           export CXXFLAGS_aarch64_linux_android="$prefix_cflags"
-          export POCKET_EXTRA_ANDROID_RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/pocket --remap-path-prefix=$HOME=/pocket --remap-path-prefix=/home/runner=/pocket"
+          export POCKET_EXTRA_ANDROID_RUSTFLAGS="--remap-path-prefix=/home/runner=/pocket --remap-path-prefix=$HOME=/pocket --remap-path-prefix=$GITHUB_WORKSPACE=/pocket --remap-path-prefix=$GITHUB_WORKSPACE/pocket-source=/pocket"
           bash sdk/scripts/build_native.sh android
           so_path="sdk/packages/pocket_flutter/android/src/main/jniLibs/arm64-v8a/libpocket_flutter.so"
           test -s "$so_path"
@@ -250,7 +250,7 @@ jobs:
           python3 sdk/scripts/prepare_upstream.py
           stage="cargo_fetch"
           cargo fetch --locked --manifest-path sdk/native/Cargo.toml
-          prefix_cflags="-ffile-prefix-map=$GITHUB_WORKSPACE=/pocket -ffile-prefix-map=$HOME=/pocket -ffile-prefix-map=/Users/runner=/pocket -fmacro-prefix-map=$GITHUB_WORKSPACE=/pocket -fmacro-prefix-map=$HOME=/pocket -fmacro-prefix-map=/Users/runner=/pocket"
+          prefix_cflags="-ffile-prefix-map=/Users/runner=/pocket -ffile-prefix-map=$HOME=/pocket -ffile-prefix-map=$GITHUB_WORKSPACE=/pocket -ffile-prefix-map=$GITHUB_WORKSPACE/pocket-source=/pocket -fmacro-prefix-map=/Users/runner=/pocket -fmacro-prefix-map=$HOME=/pocket -fmacro-prefix-map=$GITHUB_WORKSPACE=/pocket -fmacro-prefix-map=$GITHUB_WORKSPACE/pocket-source=/pocket"
           export CFLAGS="$prefix_cflags"
           export CFLAGS_aarch64_apple_ios="$prefix_cflags"
           export CFLAGS_aarch64_apple_ios_sim="$prefix_cflags"
@@ -259,7 +259,7 @@ jobs:
           export CXXFLAGS_aarch64_apple_ios="$prefix_cflags"
           export CXXFLAGS_aarch64_apple_ios_sim="$prefix_cflags"
           export CXXFLAGS_aarch64_apple_darwin="$prefix_cflags"
-          export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/pocket --remap-path-prefix=$HOME=/pocket --remap-path-prefix=/Users/runner=/pocket"
+          export RUSTFLAGS="--remap-path-prefix=/Users/runner=/pocket --remap-path-prefix=$HOME=/pocket --remap-path-prefix=$GITHUB_WORKSPACE=/pocket --remap-path-prefix=$GITHUB_WORKSPACE/pocket-source=/pocket"
           stage="build_ios"
           bash sdk/scripts/build_native.sh ios
           stage="build_macos"
