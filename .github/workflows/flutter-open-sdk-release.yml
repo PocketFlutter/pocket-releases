@@ -272,12 +272,12 @@ jobs:
           test -s "$xcfw/Info.plist" && test -s "$ios_dev" && test -s "$ios_sim" && test -s "$mac_lib"
           for archive in "$ios_dev" "$ios_sim" "$mac_lib"; do
             stage="verify_syms"
-            nm -gU "$archive" | awk '/_pocket_/{print $NF}' | sort -u > "$RUNNER_TEMP/apple-syms.txt"
+            nm --no-llvm-bc -gU "$archive" | awk '/_pocket_/{print $NF}' | sort -u > "$RUNNER_TEMP/apple-syms.txt"
             while IFS= read -r sym; do
               test -z "$sym" && continue
               grep -Fxq "$sym" "$RUNNER_TEMP/apple-syms.txt"
             done < sdk/native/exported_symbols_apple.txt
-            if nm -u "$archive" | grep -q '_rust_eh_personality'; then
+            if nm --no-llvm-bc -u "$archive" | grep -q '_rust_eh_personality'; then
               echo "::error::$archive has unresolved _rust_eh_personality" >&3
               exit 1
             fi
