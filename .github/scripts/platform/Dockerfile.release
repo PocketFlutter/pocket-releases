@@ -1,0 +1,14 @@
+# Minimal zero-shell, non-root OCI image for Pocket Open Platform.
+# Built once from verified canonical pocket-platform SHA and promoted by digest.
+FROM scratch
+
+COPY ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY pocket-platform /usr/local/bin/pocket-platform
+COPY contracts/platform /srv/pocket-platform/contracts/platform
+COPY web /srv/pocket-platform/web
+
+WORKDIR /srv/pocket-platform
+USER 65532:65532
+EXPOSE 8787
+
+ENTRYPOINT ["/usr/local/bin/pocket-platform", "serve"]
