@@ -82,6 +82,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Verify registry conformance and installer tests failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           (
             cd sdk
             npm install --ignore-scripts --legacy-peer-deps --no-audit --no-fund
@@ -100,6 +101,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Build and verify Ed25519-signed package registry failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           set -euo pipefail
           KEY_FILE="$RUNNER_TEMP/registry-key.json"
           trap 'rm -f "$KEY_FILE"' EXIT

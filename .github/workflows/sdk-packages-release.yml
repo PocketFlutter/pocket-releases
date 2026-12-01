@@ -99,6 +99,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Run host package regression tests failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           bun test sdk/scripts/tests/release_sdk_packages.test.ts \
             sdk/packages/pocket_diagnostics/test sdk/packages/pocket_cos/test \
             sdk/packages/pocket_cloudflare/test \
@@ -117,6 +118,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Run release_sdk_packages ($MODE) failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           if [[ "$MODE" == "publish" ]]; then
             node sdk/scripts/release_sdk_packages.mjs --publish
           else
@@ -135,6 +137,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Release Open SDK package only failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           scratch="$(mktemp -d)"
           trap 'rm -rf "$scratch"' EXIT
           registry=https://npm.pkg.github.com

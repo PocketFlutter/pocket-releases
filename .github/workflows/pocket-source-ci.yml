@@ -190,6 +190,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Failed to publish pending commit status to PocketFlutter/Pocket" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           gh api --method POST "repos/${SOURCE_REPO}/statuses/${SOURCE_SHA}" \
             -f state=pending \
             -f target_url="$RUN_URL" \
@@ -271,6 +272,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Verify repository architecture contracts failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           python3 sdk/scripts/check_architecture.py
 
       - name: Verify maintained public API documentation inventory
@@ -279,6 +281,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Verify maintained public API documentation inventory failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           python3 sdk/scripts/check_api_docs.py
 
       - uses: oven-sh/setup-bun@v2
@@ -291,6 +294,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Verify SDK package registry and contract conformance failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           bun sdk/scripts/check_registry_conformance.ts --json
 
       - uses: dtolnay/rust-toolchain@stable
@@ -303,6 +307,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Install system patch tool failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           sudo apt-get update
           sudo apt-get install -y patch gdb llvm
 
@@ -312,6 +317,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Prepare pinned PocketJS upstream failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           python3 scripts/prepare_upstream.py
           bun install --frozen-lockfile --cwd .cache/pocketjs
 
@@ -321,6 +327,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Clippy native host and worker runtime failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           cargo clippy --locked --manifest-path sdk/native/Cargo.toml --all-targets
 
       - name: Diagnose native memory safety with AddressSanitizer
@@ -338,6 +345,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Diagnose native memory safety with AddressSanitizer failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           ulimit -c unlimited
           sudo sysctl -w kernel.core_pattern=/tmp/pocket-native-asan-core.%p
           for attempt in $(seq 1 20); do
@@ -352,6 +360,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Test native host and worker runtime failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           ulimit -c unlimited
           sudo sysctl -w kernel.core_pattern=/tmp/pocket-native-core.%p
           timeout --signal=ABRT --kill-after=5s 60s cargo test --locked --manifest-path sdk/native/Cargo.toml
@@ -372,6 +381,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Diagnose a native test crash failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           shopt -s nullglob
           if [[ "$ASAN_TEST_OUTCOME" == failure ]]; then
             test_binary=$(find /tmp/pocket-native-asan/x86_64-unknown-linux-gnu/debug/deps -maxdepth 1 -type f -name 'pocket_flutter-*' -executable | head -1)
@@ -445,6 +455,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Install pinned compiler patch dependency failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           choco install patch -y --no-progress
 
       - name: Prepare pinned compiler sources for Studio imports
@@ -452,6 +463,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Prepare pinned compiler sources for Studio imports failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           python scripts/prepare_upstream.py
           bun install --frozen-lockfile --cwd .cache/pocketjs
 
@@ -460,6 +472,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Install SDK dependencies without install scripts failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           npm install --ignore-scripts --legacy-peer-deps --no-audit --no-fund
 
       - name: Install Playwright Chromium
@@ -467,6 +480,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Install Playwright Chromium failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           npx playwright install chromium
 
       - name: Verify Studio standalone and source upgrade on Windows
@@ -476,6 +490,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Verify Studio standalone and source upgrade on Windows failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           npm exec --yes --package=bun@1.4.4 -- bun test --timeout 60000 editor/test/studio_upgrade.test.ts editor/test/source_upgrade_git.test.ts scripts/tests/editor_service.test.ts scripts/tests/install_studio.test.ts
 
       - *write_safe_summary
@@ -514,6 +529,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Install system patch tool failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           sudo apt-get update
           sudo apt-get install -y patch llvm lld iproute2 net-tools lsof procps
 
@@ -523,6 +539,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Prepare pinned PocketJS upstream failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           python3 scripts/prepare_upstream.py
           bun install --frozen-lockfile --cwd .cache/pocketjs
 
@@ -532,6 +549,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Install SDK JS dependencies failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           npm install --ignore-scripts --legacy-peer-deps --no-audit --no-fund
 
       - name: Verify surfaces launch permit suite
@@ -551,6 +569,7 @@ jobs:
           fi
           exec 3>&1
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           if bun scripts/test_js.ts "${suites[@]}"; then
             echo "PASS: Surfaces launch permit suite" >&3
             printf -- '- **Surfaces launch permit suite**: PASS\n' >> "$GITHUB_STEP_SUMMARY"
@@ -570,6 +589,7 @@ jobs:
           )
           exec 3>&1
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           failed=0
           for entry in "${entries[@]}"; do
             label="${entry%%:*}"
@@ -600,6 +620,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Install Chromium for browser regression tests failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           npx playwright install --with-deps chromium
 
       - name: Build current WebAssembly engine for browser suites
@@ -610,6 +631,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Build current WebAssembly engine for browser suites failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           bun scripts/build_web_engine.ts --outdir=.pocket-build/web-engine
 
       - name: Install Showcase demo JS dependencies
@@ -618,6 +640,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Install Showcase demo JS dependencies failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           bun install --ignore-scripts
 
       - name: Build native probe and bytecode compiler
@@ -626,6 +649,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Build native probe and bytecode compiler failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           cargo build --locked --release --manifest-path sdk/native/Cargo.toml --bin pocket_probe --bin pocketjs_bytecode
           mkdir -p sdk/native/target/debug
           ln -sf ../release/pocket_probe sdk/native/target/debug/pocket_probe
@@ -651,6 +675,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Verify standalone Lantern guest build failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           bun scripts/build_mini_apps.ts --mini-app=lantern
 
       - name: Verify Studio upgrade lifecycle before packaging
@@ -661,6 +686,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Verify Studio upgrade lifecycle before packaging failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           npm exec --yes --package=bun@1.4.4 -- bun test --timeout 60000 editor/test/studio_upgrade.test.ts editor/test/source_upgrade_git.test.ts scripts/tests/editor_service.test.ts scripts/tests/install_studio.test.ts
 
       - name: Verify Open SDK client, guest build and signed registry
@@ -673,6 +699,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Open SDK package verification failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           bun test packages/pocket_open_sdk/test/client.test.ts
           bun test scripts/tests/build_guest_open_sdk.test.ts
           bun test scripts/tests/package_registry.test.ts -t "official SDK packages deterministically"
@@ -690,6 +717,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Run SDK JS package and toolchain suites failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           bun scripts/test_js.ts \
             packages/pocket_ui/test \
             packages/pocket_vn/test \
@@ -724,6 +752,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Run Showcase guest compilation, ablation, and native probe suites failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           bash demo/js/scripts/test_guest.sh
 
       - *write_safe_summary
@@ -755,6 +784,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Compile and test font callbacks on the minimum Dart SDK failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           flutter pub get
           flutter test test/pocket_host_fonts_test.dart
 
@@ -810,6 +840,7 @@ jobs:
         run: |
           exec 3>&1
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           analyze_targets=()
           for candidate in lib/src/pocket_platform_catalog.dart lib/src/pocket_launch_permit.dart test/platform_catalog_test.dart test/launch_permit_test.dart; do
             if [[ -e "$candidate" ]]; then
@@ -833,6 +864,7 @@ jobs:
         run: |
           exec 3>&1
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           tests=(test/system_host_platform_catalog_test.dart test/system_host_platform_catalog_coverage_test.dart)
           if [[ -f test/platform_data_test.dart ]]; then
             tests+=(test/platform_data_test.dart)
@@ -886,6 +918,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Analyze and test pocket_services failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           flutter pub get --enforce-lockfile
           flutter analyze --no-fatal-infos lib test
           flutter test
@@ -901,6 +934,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Install rsvg-convert & generate SVG fidelity fixtures failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           sudo apt-get update && sudo apt-get install -y librsvg2-bin
           bun sdk/scripts/svg_fidelity_check.ts --emit-fixtures /tmp/svg-fidelity-fixtures.json
 
@@ -912,6 +946,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Analyze and test pocket_flutter failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           flutter pub get --enforce-lockfile
           flutter analyze --no-fatal-infos lib test
           flutter test
@@ -922,6 +957,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Analyze and test sdk root package failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           flutter pub get --enforce-lockfile
           flutter analyze --no-fatal-infos lib test
           flutter test
@@ -936,6 +972,7 @@ jobs:
           fi
           exec 3>&1
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           if flutter pub get --enforce-lockfile && flutter test --no-pub test/pocket_back_edge_regression_test.dart; then
             echo "PASS: pocket_system back-edge regression suite" >&3
             printf -- '- **pocket_system back-edge regression suite**: PASS\n' >> "$GITHUB_STEP_SUMMARY"
@@ -954,6 +991,7 @@ jobs:
           phase="init"
           trap 'echo "::error::Analyze and test Showcase demo Flutter host failed (phase=${phase:-unknown})" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           phase="pub_get"
           flutter pub get --enforce-lockfile
           phase="analyze"
@@ -973,6 +1011,7 @@ jobs:
           pkg="init"
           trap 'echo "::error::Analyze and test supported-target host packages failed (package=${pkg:-unknown})" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           for candidate in pocket_bridge pocket_hardware_core pocket_bluetooth; do
             if [[ -d "sdk/packages/$candidate/lib" ]]; then
               pkg="$candidate"
@@ -1029,6 +1068,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Install system dependencies failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           sudo apt-get update && sudo apt-get install -y patch
 
       - name: Prepare upstream & install JS dependencies
@@ -1037,6 +1077,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Prepare upstream & install JS dependencies failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           python3 scripts/prepare_upstream.py
           bun install --frozen-lockfile --cwd .cache/pocketjs
           npm install --ignore-scripts --legacy-peer-deps --no-audit --no-fund
@@ -1047,6 +1088,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Run static checks & Rust vector unit tests failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           python3 sdk/scripts/check_architecture.py
           python3 sdk/scripts/check_api_docs.py
           node --check sdk/editor/client/preview.js
@@ -1063,6 +1105,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Build release pocket_probe and pocketjs_bytecode failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           cargo build --locked --release --manifest-path sdk/native/Cargo.toml --bin pocket_probe --bin pocketjs_bytecode
 
       - name: Run SVG & PVEC unit + native E2E tests
@@ -1076,6 +1119,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Run SVG & PVEC unit + native E2E tests failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           bun test sdk/scripts/tests/svg_vector.test.ts
 
       - name: Run SVG & PVEC benchmark suite
@@ -1089,6 +1133,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Run SVG & PVEC benchmark suite failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           bun sdk/scripts/benchmarks/svg_vector_bench.ts
 
       - *write_safe_summary
@@ -1125,6 +1170,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Install rsvg-convert & generate SVG fidelity fixtures failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           sudo apt-get update && sudo apt-get install -y librsvg2-bin
           bun sdk/scripts/svg_fidelity_check.ts --emit-fixtures /tmp/svg-fidelity-fixtures.json
 
@@ -1136,6 +1182,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Run Flutter pub get, analyze, fidelity gate, and vector benchmark failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           set -o pipefail
           flutter pub get --enforce-lockfile
           flutter analyze --no-fatal-infos lib test
@@ -1185,6 +1232,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Install patch, Pillow, and prepare the pinned PocketJS engine failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           sudo apt-get update
           sudo apt-get install -y patch python3-pil
           python3 scripts/prepare_upstream.py
@@ -1196,6 +1244,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Build native FFI runtime library, bytecode compiler, and native probe failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           cargo_bins=(--lib --bin pocketjs_bytecode)
           if grep -qF '"screenshot"' sdk/native/src/bin/pocket_probe.rs 2>/dev/null; then
             cargo_bins+=(--bin pocket_probe)
@@ -1215,6 +1264,7 @@ jobs:
           log="$(mktemp)"
           trap 'rm -f "$log"' EXIT
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           [[ -f "$POCKET_NATIVE_LIBRARY" ]]
           flutter pub get --enforce-lockfile
           test_status=0
@@ -1283,6 +1333,7 @@ jobs:
             exit 0
           fi
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           candidate_sha="${SOURCE_SHA,,}"
           if [[ -n "$VISUAL_BASELINE_SHA" ]]; then
             baseline_sha="${VISUAL_BASELINE_SHA,,}"
@@ -1607,6 +1658,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Verify repository architecture contracts failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           python3 sdk/scripts/check_architecture.py
           python3 sdk/scripts/check_api_docs.py
 
@@ -1620,6 +1672,7 @@ jobs:
           exec 3>&1
           trap 'echo "::error::Install patch and prepare the pinned PocketJS engine failed" >&3' ERR
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           sudo apt-get update
           sudo apt-get install -y patch
           python3 scripts/prepare_upstream.py
@@ -1633,6 +1686,7 @@ jobs:
           log="$(mktemp)"
           trap 'rm -f "$log"' EXIT
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           cargo test --locked --manifest-path sdk/native/Cargo.toml --lib >"$log" 2>&1
           summary_line="$(grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed; [0-9]+ ignored; [0-9]+ measured; [0-9]+ filtered out; finished in [0-9]+\.[0-9]+s$' "$log" | tail -n 1)"
           [[ "$summary_line" =~ ^test\ result:\ ok\.\ ([1-9][0-9]*)\ passed\;\ 0\ failed\;\ ([0-9]+)\ ignored\;\ ([0-9]+)\ measured\;\ ([0-9]+)\ filtered\ out\;\ finished\ in\ ([0-9]+\.[0-9]+s)$ ]]
@@ -1649,6 +1703,7 @@ jobs:
           log="$(mktemp)"
           trap 'rm -f "$log"' EXIT
           exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           cargo test --locked --release --manifest-path sdk/native/Cargo.toml --lib retained_draw_list -- --nocapture >"$log" 2>&1
           summary_line="$(grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed; [0-9]+ ignored; [0-9]+ measured; [0-9]+ filtered out; finished in [0-9]+\.[0-9]+s$' "$log" | tail -n 1)"
@@ -1788,6 +1843,7 @@ jobs:
           if [[ -n "$GH_TOKEN" ]]; then
             if (
               exec >/dev/null 2>&1
+              unset GITHUB_ACTIONS
               gh api --method POST "repos/${SOURCE_REPO}/statuses/${SOURCE_SHA}" \
                 -f state="$final_state" \
                 -f target_url="$RUN_URL" \
