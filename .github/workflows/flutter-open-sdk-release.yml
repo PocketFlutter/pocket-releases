@@ -148,10 +148,14 @@ jobs:
         working-directory: pocket-source
         run: |
           exec 3>&1
-          trap 'echo "::error::Android arm64-v8a native build or leak audit failed" >&3' ERR
-          exec >/dev/null 2>&1
+          log_file="$RUNNER_TEMP/android-build.log"
+          stage="init"
+          trap 'rc=$?; echo "::error::Android build failed at stage=$stage" >&3; if [[ -f "$log_file" ]]; then sed -E "s|$GITHUB_WORKSPACE|<ws>|g; s|$HOME|<home>|g; s|PocketFlutter/Pocket|<private-repo>|g" "$log_file" | tail -n 20 >&3 || true; fi; rm -f "$log_file"' ERR
+          exec >"$log_file" 2>&1
+          stage="apt"
           sudo apt-get update
           sudo apt-get install -y clang libclang-dev llvm-dev patch binutils
+          stage="ndk_detect"
           ndk_dir="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_ROOT:-}}"
           if [[ -z "$ndk_dir" || ! -d "$ndk_dir" ]]; then
             ndk_dir="$(ls -d "${ANDROID_HOME:-$ANDROID_SDK_ROOT}"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)"
@@ -159,27 +163,39 @@ jobs:
           test -n "$ndk_dir" && test -d "$ndk_dir"
           export POCKET_ANDROID_NDK="$ndk_dir"
           export LIBCLANG_PATH="${LIBCLANG_PATH:-$(llvm-config --libdir 2>/dev/null || dirname "$(ldconfig -p | awk '/libclang\.so/{print $NF; exit}')")}"
+          stage="prepare_upstream"
           python3 sdk/scripts/prepare_upstream.py
+          stage="cargo_fetch"
           cargo fetch --locked --manifest-path sdk/native/Cargo.toml
-          export POCKET_EXTRA_ANDROID_RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/pocket --remap-path-prefix=$HOME=/pocket"
+          stage="build_android"
+          prefix_cflags="-ffile-prefix-map=$GITHUB_WORKSPACE=/pocket -ffile-prefix-map=$HOME=/pocket -fmacro-prefix-map=$GITHUB_WORKSPACE=/pocket -fmacro-prefix-map=$HOME=/pocket"
+          export CFLAGS="$prefix_cflags"
+          export CFLAGS_aarch64_linux_android="$prefix_cflags"
+          export CXXFLAGS="$prefix_cflags"
+          export CXXFLAGS_aarch64_linux_android="$prefix_cflags"
+          export POCKET_EXTRA_ANDROID_RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/pocket --remap-path-prefix=$HOME=/pocket --remap-path-prefix=/home/runner=/pocket"
           bash sdk/scripts/build_native.sh android
           so_path="sdk/packages/pocket_flutter/android/src/main/jniLibs/arm64-v8a/libpocket_flutter.so"
           test -s "$so_path"
+          stage="verify_syms"
           nm -D --defined-only "$so_path" | awk '{print $NF}' | sort -u > "$RUNNER_TEMP/android-syms.txt"
           while IFS= read -r sym; do
             clean_sym="${sym#_}"
             test -z "$clean_sym" && continue
             grep -Fxq "$clean_sym" "$RUNNER_TEMP/android-syms.txt"
           done < sdk/native/exported_symbols_apple.txt
+          stage="verify_debug_info"
           if readelf -S "$so_path" | grep -q '\.debug_info'; then
             echo "::error::libpocket_flutter.so contains unexpected .debug_info section" >&3
             exit 1
           fi
+          stage="verify_strings"
           if strings -a "$so_path" | grep -E -q "$GITHUB_WORKSPACE|pocket-source|/home/runner"; then
             echo "::error::libpocket_flutter.so contains remapped-out host workspace path strings" >&3
+            strings -a "$so_path" | grep -E "$GITHUB_WORKSPACE|pocket-source|/home/runner" | head -n 5 | sed -E "s|$GITHUB_WORKSPACE|<ws>|g; s|$HOME|<home>|g" >&3 || true
             exit 1
           fi
-          rm -f "$RUNNER_TEMP/android-syms.txt"
+          rm -f "$RUNNER_TEMP/android-syms.txt" "$log_file"
           printf 'Built and verified Android arm64-v8a libpocket_flutter.so\n' >&3
 
       - uses: actions/upload-artifact@v7
@@ -226,31 +242,52 @@ jobs:
         working-directory: pocket-source
         run: |
           exec 3>&1
-          trap 'echo "::error::Apple iOS/macOS native build or leak audit failed" >&3' ERR
-          exec >/dev/null 2>&1
+          log_file="$RUNNER_TEMP/apple-build.log"
+          stage="init"
+          trap 'rc=$?; echo "::error::Apple build failed at stage=$stage" >&3; if [[ -f "$log_file" ]]; then sed -E "s|$GITHUB_WORKSPACE|<ws>|g; s|$HOME|<home>|g; s|/Users/runner|<home>|g; s|PocketFlutter/Pocket|<private-repo>|g" "$log_file" | tail -n 20 >&3 || true; fi; rm -f "$log_file"' ERR
+          exec >"$log_file" 2>&1
+          stage="prepare_upstream"
           python3 sdk/scripts/prepare_upstream.py
+          stage="cargo_fetch"
           cargo fetch --locked --manifest-path sdk/native/Cargo.toml
+          prefix_cflags="-ffile-prefix-map=$GITHUB_WORKSPACE=/pocket -ffile-prefix-map=$HOME=/pocket -ffile-prefix-map=/Users/runner=/pocket -fmacro-prefix-map=$GITHUB_WORKSPACE=/pocket -fmacro-prefix-map=$HOME=/pocket -fmacro-prefix-map=/Users/runner=/pocket"
+          export CFLAGS="$prefix_cflags"
+          export CFLAGS_aarch64_apple_ios="$prefix_cflags"
+          export CFLAGS_aarch64_apple_ios_sim="$prefix_cflags"
+          export CFLAGS_aarch64_apple_darwin="$prefix_cflags"
+          export CXXFLAGS="$prefix_cflags"
+          export CXXFLAGS_aarch64_apple_ios="$prefix_cflags"
+          export CXXFLAGS_aarch64_apple_ios_sim="$prefix_cflags"
+          export CXXFLAGS_aarch64_apple_darwin="$prefix_cflags"
           export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/pocket --remap-path-prefix=$HOME=/pocket --remap-path-prefix=/Users/runner=/pocket"
+          stage="build_ios"
           bash sdk/scripts/build_native.sh ios
+          stage="build_macos"
           bash sdk/scripts/build_native.sh macos
+          stage="check_xcframework"
           xcfw="sdk/packages/pocket_flutter/ios/pocket_flutter/Frameworks/PocketFlutter.xcframework"
           ios_dev="$xcfw/ios-arm64/libpocket_flutter.a"
           ios_sim="$xcfw/ios-arm64-simulator/libpocket_flutter.a"
           mac_lib="sdk/packages/pocket_flutter/macos/Frameworks/libpocket_flutter.a"
           test -s "$xcfw/Info.plist" && test -s "$ios_dev" && test -s "$ios_sim" && test -s "$mac_lib"
           for archive in "$ios_dev" "$ios_sim" "$mac_lib"; do
+            stage="verify_syms"
             nm -gU "$archive" | awk '/_pocket_/{print $NF}' | sort -u > "$RUNNER_TEMP/apple-syms.txt"
             while IFS= read -r sym; do
               test -z "$sym" && continue
               grep -Fxq "$sym" "$RUNNER_TEMP/apple-syms.txt"
             done < sdk/native/exported_symbols_apple.txt
+            stage="verify_strings"
             if strings -a "$archive" | grep -E -q "$GITHUB_WORKSPACE|pocket-source|/Users/runner"; then
               echo "::error::$archive contains workspace path strings" >&3
+              strings -a "$archive" | grep -E "$GITHUB_WORKSPACE|pocket-source|/Users/runner" | head -n 5 | sed -E "s|$GITHUB_WORKSPACE|<ws>|g; s|$HOME|<home>|g; s|/Users/runner|<home>|g" >&3 || true
               exit 1
             fi
           done
           rm -f "$RUNNER_TEMP/apple-syms.txt"
+          stage="swift_dump"
           swift package --package-path sdk/packages/pocket_flutter/ios/pocket_flutter dump-package
+          rm -f "$log_file"
           printf 'Built and verified iOS XCFramework and macOS libpocket_flutter.a\n' >&3
 
       - uses: actions/upload-artifact@v7
