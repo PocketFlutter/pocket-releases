@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pocketjs.dev/schema/platform/launch-permit-1.json",
+  "title": "Pocket Platform Launch Permit",
+  "description": "Short-lived signed online launch permit authorizing the host to open a specific third-party mini-app release.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "appId",
+    "releaseId",
+    "packageDigest",
+    "env",
+    "channel",
+    "sessionNonce",
+    "notBefore",
+    "notAfter",
+    "policyEpoch"
+  ],
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "appId": {
+      "type": "string",
+      "pattern": "^3p\\.[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+      "description": "Third-party mini-app identifier authorized to launch."
+    },
+    "releaseId": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Platform release identifier bound to this launch."
+    },
+    "packageDigest": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$",
+      "description": "Lowercase 64-character hex SHA-256 package digest that the downloaded or cached package must match."
+    },
+    "env": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Authorized deployment environment."
+    },
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Authorized distribution channel."
+    },
+    "sessionNonce": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Opaque launch session nonce binding this permit to the launch request."
+    },
+    "notBefore": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Inclusive validity start time in Unix seconds."
+    },
+    "notAfter": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Inclusive validity expiration time in Unix seconds."
+    },
+    "policyEpoch": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Minimum required host trust policy epoch; fails with launch_permit_epoch_stale if the permit epoch is older than the host's persisted trust policy epoch."
+    }
+  }
+}

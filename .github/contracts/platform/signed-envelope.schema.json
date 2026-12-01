@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pocketjs.dev/schema/platform/signed-envelope-1.json",
+  "title": "Pocket Platform Signed Envelope",
+  "description": "Ed25519 signed envelope wrapping exact UTF-8 JSON payload bytes for Pocket Open Platform catalogs, launch permits, and trust policies.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "keyId",
+    "payload",
+    "signature"
+  ],
+  "properties": {
+    "keyId": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+      "description": "Identifier of the Ed25519 signing key."
+    },
+    "payload": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9+/]+={0,2}$",
+      "contentEncoding": "base64",
+      "description": "Base64-encoded exact UTF-8 payload bytes signed by signature."
+    },
+    "signature": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9+/]+={0,2}$",
+      "contentEncoding": "base64",
+      "description": "Base64-encoded 64-byte Ed25519 signature over the exact decoded UTF-8 payload bytes."
+    }
+  }
+}

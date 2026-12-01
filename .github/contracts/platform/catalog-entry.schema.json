@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pocketjs.dev/schema/platform/catalog-entry-1.json",
+  "title": "Pocket Platform Catalog Entry",
+  "description": "Admitted third-party mini-app entry inside a signed Pocket Open Platform catalog.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "appId",
+    "releaseId",
+    "buildNo",
+    "packageDigest",
+    "packageBaseUrl",
+    "releaseKeyId",
+    "abi",
+    "minBuild",
+    "capabilityCeiling",
+    "domains",
+    "storageQuotaBytes",
+    "trustTier",
+    "env",
+    "channel"
+  ],
+  "properties": {
+    "appId": {
+      "type": "string",
+      "pattern": "^3p\\.[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+      "description": "Platform-assigned immutable third-party mini-app identifier (must start with 3p.)."
+    },
+    "releaseId": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Unique platform release identifier for this published build."
+    },
+    "buildNo": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Monotonically increasing positive build number for anti-downgrade admission."
+    },
+    "packageDigest": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$",
+      "description": "Lowercase 64-character hex SHA-256 digest of the signed package manifest payload bytes (or canonical contentHash)."
+    },
+    "packageBaseUrl": {
+      "type": "string",
+      "format": "uri",
+      "minLength": 1,
+      "description": "HTTPS (or explicit debug HTTP) base URL where signed-manifest.json, bundles/, and blobs/ are hosted."
+    },
+    "releaseKeyId": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+      "description": "Ed25519 release key ID certified by the host root trust policy (with appScope matching 3p.* or this appId)."
+    },
+    "abi": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Required QuickJS / Pocket runtime ABI string."
+    },
+    "minBuild": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Minimum build floor enforced by the host for this mini-app."
+    },
+    "capabilityCeiling": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Maximum HostBridge capabilities approved by platform review for this release."
+    },
+    "domains": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Approved outbound HTTPS origins/domains for this release."
+    },
+    "storageQuotaBytes": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Per-app local storage quota in bytes."
+    },
+    "trustTier": {
+      "type": "string",
+      "const": "third-party",
+      "description": "Trust classification tier; locked to third-party for open platform catalog entries."
+    },
+    "env": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Target deployment environment (for example dev, preview, staging, prod)."
+    },
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Target distribution channel (for example preview, stable, canary)."
+    }
+  }
+}
