@@ -277,6 +277,10 @@ jobs:
               test -z "$sym" && continue
               grep -Fxq "$sym" "$RUNNER_TEMP/apple-syms.txt"
             done < sdk/native/exported_symbols_apple.txt
+            if nm -u "$archive" | grep -q '_rust_eh_personality'; then
+              echo "::error::$archive has unresolved _rust_eh_personality" >&3
+              exit 1
+            fi
             stage="verify_strings"
             if strings -a "$archive" | grep -E -q "$GITHUB_WORKSPACE|pocket-source|/Users/runner"; then
               echo "::error::$archive contains workspace path strings" >&3
