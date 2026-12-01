@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pocketjs.dev/schema/platform/platform-catalog-1.json",
+  "title": "Pocket Platform Catalog",
+  "description": "Dynamic third-party mini-app catalog payload signed by a platform release key certified under the host root trust policy.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "epoch",
+    "issuedAt",
+    "applications"
+  ],
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "schemaVersion": {
+      "type": "integer",
+      "const": 1
+    },
+    "epoch": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Monotonically non-decreasing catalog epoch; lower epochs or conflicting payloads at the same epoch are rejected."
+    },
+    "issuedAt": {
+      "type": "string",
+      "format": "date-time",
+      "description": "RFC 3339 / ISO-8601 timestamp when the platform catalog snapshot was issued."
+    },
+    "applications": {
+      "type": "array",
+      "items": {
+        "$ref": "catalog-entry.schema.json"
+      },
+      "description": "List of approved third-party mini-app catalog entries."
+    }
+  }
+}

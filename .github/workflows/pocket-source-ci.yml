@@ -491,7 +491,13 @@ jobs:
           trap 'echo "::error::Verify Studio standalone and source upgrade on Windows failed" >&3' ERR
           exec >/dev/null 2>&1
           unset GITHUB_ACTIONS
-          npm exec --yes --package=bun@1.4.4 -- bun test --timeout 60000 editor/test/studio_upgrade.test.ts editor/test/source_upgrade_git.test.ts scripts/tests/editor_service.test.ts scripts/tests/install_studio.test.ts
+          log_file="${RUNNER_TEMP:-/tmp}/studio-upgrade-win.log"
+          if ! npm exec --yes --package=bun@1.4.4 -- bun test --timeout 60000 editor/test/studio_upgrade.test.ts editor/test/source_upgrade_git.test.ts scripts/tests/editor_service.test.ts scripts/tests/install_studio.test.ts >"$log_file" 2>&1; then
+            sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' "$log_file" | tr -d '\r' | grep -E '\[upgrade lifecycle|^\((fail|timeout)\)|^[[:space:]]*(error|Error|AssertionError|SyntaxError|ReferenceError|TypeError|ResolveMessage|TimeoutError):|^[[:space:]]*(Expected|Received):|timed out after [0-9]+ms|[0-9]+ (pass|fail)|Ran [0-9]+ tests' | head -n 80 >&3 || true
+            rm -f "$log_file"
+            false
+          fi
+          rm -f "$log_file"
 
       - *write_safe_summary
 
@@ -718,7 +724,8 @@ jobs:
           trap 'echo "::error::Run SDK JS package and toolchain suites failed" >&3' ERR
           exec >/dev/null 2>&1
           unset GITHUB_ACTIONS
-          bun scripts/test_js.ts \
+          log_file="/tmp/sdk-js-suites.log"
+          if ! bun scripts/test_js.ts \
             packages/pocket_ui/test \
             packages/pocket_vn/test \
             packages/pocket_spine/test \
@@ -737,7 +744,16 @@ jobs:
             editor/test/preview_root_storage_startup.test.ts \
             editor/test/preview_idle_mini_app.test.ts \
             editor/test/preview_storage.test.ts \
-            editor/test/cloudflare_and_packages_studio.test.ts
+            editor/test/cloudflare_and_packages_studio.test.ts >"$log_file" 2>&1; then
+            cleaned_log="${log_file}.clean"
+            sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' "$log_file" | tr -d '\r' | sed -E 's|^FAILED: .*/pocket-source/|FAILED: |' >"$cleaned_log"
+            grep -E '^Isolated JS suites:|^FAILED:' "$cleaned_log" | head -n 60 >&3 || true
+            grep -E '^\((fail|timeout)\)|^[[:space:]]*(error|Error|AssertionError|SyntaxError|ReferenceError|TypeError|ResolveMessage|TimeoutError):|^[[:space:]]*(Expected|Received):|timed out after [0-9]+ms' "$cleaned_log" | head -n 80 >&3 || true
+            rm -f "$cleaned_log"
+            rm -f "$log_file"
+            false
+          fi
+          rm -f "$log_file"
 
       - name: Run Showcase guest compilation, ablation, and native probe suites
         working-directory: pocket-source

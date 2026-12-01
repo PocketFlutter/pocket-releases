@@ -1,0 +1,617 @@
+name: Pocket Flutter Open SDK Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact PocketFlutter/Pocket commit on main
+        required: true
+        type: string
+      publish_release:
+        description: Publish GitHub Release and mirror snapshot to PocketFlutter/pocket-open-sdk
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pocket-flutter-open-sdk-release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  validate-source:
+    name: validate-source
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: pocket-source-ci
+    outputs:
+      source_sha: ${{ steps.inputs.outputs.sha }}
+      version: ${{ steps.metadata.outputs.version }}
+      tag: ${{ steps.metadata.outputs.tag }}
+    steps:
+      - name: Validate source commit input
+        id: inputs
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          SOURCE_KEY_AVAILABLE: ${{ secrets.POCKET_SOURCE_SSH_KEY != '' }}
+          OPEN_SDK_PUSH_AVAILABLE: ${{ secrets.POCKET_OPEN_SDK_PUSH_SSH_KEY != '' }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+        run: |
+          [[ "$SOURCE_KEY_AVAILABLE" == true ]] || { echo "::error::Missing POCKET_SOURCE_SSH_KEY"; exit 1; }
+          if [[ "$PUBLISH_RELEASE" == true ]]; then
+            [[ "$OPEN_SDK_PUSH_AVAILABLE" == true ]] || { echo "::error::Missing POCKET_OPEN_SDK_PUSH_SSH_KEY"; exit 1; }
+          fi
+          [[ "$SOURCE_SHA" =~ ^[0-9a-fA-F]{40}$ ]] ||
+            { echo "::error::Expected a full 40-character source SHA"; exit 1; }
+          printf 'sha=%s\n' "${SOURCE_SHA,,}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          repository: PocketFlutter/Pocket
+          ref: ${{ steps.inputs.outputs.sha }}
+          path: pocket-source
+          ssh-key: ${{ secrets.POCKET_SOURCE_SSH_KEY }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Verify ancestry on PocketFlutter/Pocket main
+        working-directory: pocket-source
+        env:
+          SOURCE_SHA: ${{ steps.inputs.outputs.sha }}
+        run: |
+          if [[ "$(git rev-parse --verify HEAD 2>/dev/null)" != "$SOURCE_SHA" ]] ||
+             ! git merge-base --is-ancestor "$SOURCE_SHA" refs/remotes/origin/main >/dev/null 2>&1; then
+            echo "::error::Source SHA must match checkout HEAD and belong to PocketFlutter/Pocket main"
+            exit 1
+          fi
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.9
+
+      - name: Validate SDK version, exporter unit tests, and target release tags
+        id: metadata
+        working-directory: pocket-source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+        run: |
+          exec 3>&1
+          log_file="$RUNNER_TEMP/validate-source.log"
+          trap 'rc=$?; if [[ $rc -ne 0 && -f "$log_file" ]]; then sed -E "s|$GITHUB_WORKSPACE|<workspace>|g; s|/Volumes/ORICO|<redacted>|g" "$log_file" | tail -n 30 >&3 || true; fi; rm -f "$log_file"; echo "::error::Flutter Open-SDK source validation failed" >&3' ERR
+          exec >"$log_file" 2>&1
+          version="$(node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            import { SDK_VERSION } from "./sdk/scripts/prebuilt_tools.mjs";
+            const version = JSON.parse(readFileSync("sdk/package.json", "utf8")).version;
+            if (!/^\d+\.\d+\.\d+$/.test(version) || version !== SDK_VERSION) throw new Error("SDK version mismatch");
+            process.stdout.write(version);
+          ')"
+          tag="flutter-sdk-v$version"
+          if [[ "$PUBLISH_RELEASE" == true ]]; then
+            matching_refs="$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq '.[].ref')"
+            if grep -Fxq "refs/tags/$tag" <<<"$matching_refs" || gh release view "$tag" >/dev/null 2>&1; then
+              echo "::error::Tag or release $tag already exists" >&3
+              exit 1
+            fi
+          fi
+          printf 'version=%s\ntag=%s\n' "$version" "$tag" >> "$GITHUB_OUTPUT"
+          bun test --timeout 60000 sdk/scripts/tests/export_flutter_sdk.test.ts
+          rm -f "$log_file"
+          printf 'Validated Flutter Open-SDK source for %s\n' "$version" >&3
+
+      - name: Remove private source checkout
+        if: always()
+        run: rm -rf pocket-source
+
+  build-android:
+    name: build-android-arm64
+    needs: validate-source
+    runs-on: ubuntu-24.04
+    environment: pocket-source-ci
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: PocketFlutter/Pocket
+          ref: ${{ needs.validate-source.outputs.source_sha }}
+          path: pocket-source
+          ssh-key: ${{ secrets.POCKET_SOURCE_SSH_KEY }}
+          persist-credentials: false
+
+      - name: Verify source checkout SHA
+        working-directory: pocket-source
+        env:
+          SOURCE_SHA: ${{ needs.validate-source.outputs.source_sha }}
+        run: |
+          if [[ "$(git rev-parse --verify HEAD 2>/dev/null)" != "$SOURCE_SHA" ]]; then
+            echo "::error::Source checkout does not match verified SHA"
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.1
+          targets: aarch64-linux-android
+
+      - name: Build and verify Android arm64-v8a runtime library
+        working-directory: pocket-source
+        run: |
+          exec 3>&1
+          log_file="$RUNNER_TEMP/android-build.log"
+          stage="init"
+          trap 'rc=$?; echo "::error::Android build failed at stage=$stage" >&3; if [[ -f "$log_file" ]]; then sed -E "s|$GITHUB_WORKSPACE|<ws>|g; s|$HOME|<home>|g; s|PocketFlutter/Pocket|<private-repo>|g" "$log_file" | tail -n 20 >&3 || true; fi; rm -f "$log_file"' ERR
+          exec >"$log_file" 2>&1
+          stage="apt"
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev llvm-dev patch binutils
+          stage="ndk_detect"
+          ndk_dir="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_ROOT:-}}"
+          if [[ -z "$ndk_dir" || ! -d "$ndk_dir" ]]; then
+            ndk_dir="$(ls -d "${ANDROID_HOME:-$ANDROID_SDK_ROOT}"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          test -n "$ndk_dir" && test -d "$ndk_dir"
+          export POCKET_ANDROID_NDK="$ndk_dir"
+          export LIBCLANG_PATH="${LIBCLANG_PATH:-$(llvm-config --libdir 2>/dev/null || dirname "$(ldconfig -p | awk '/libclang\.so/{print $NF; exit}')")}"
+          stage="prepare_upstream"
+          python3 sdk/scripts/prepare_upstream.py
+          stage="cargo_fetch"
+          cargo fetch --locked --manifest-path sdk/native/Cargo.toml
+          stage="build_android"
+          prefix_cflags="-ffile-prefix-map=/home/runner=/pocket -ffile-prefix-map=$HOME=/pocket -ffile-prefix-map=$GITHUB_WORKSPACE=/pocket -ffile-prefix-map=$GITHUB_WORKSPACE/pocket-source=/pocket -fmacro-prefix-map=/home/runner=/pocket -fmacro-prefix-map=$HOME=/pocket -fmacro-prefix-map=$GITHUB_WORKSPACE=/pocket -fmacro-prefix-map=$GITHUB_WORKSPACE/pocket-source=/pocket"
+          export CFLAGS="$prefix_cflags"
+          export CFLAGS_aarch64_linux_android="$prefix_cflags"
+          export CXXFLAGS="$prefix_cflags"
+          export CXXFLAGS_aarch64_linux_android="$prefix_cflags"
+          export POCKET_EXTRA_ANDROID_RUSTFLAGS="--remap-path-prefix=/home/runner=/pocket --remap-path-prefix=$HOME=/pocket --remap-path-prefix=$GITHUB_WORKSPACE=/pocket --remap-path-prefix=$GITHUB_WORKSPACE/pocket-source=/pocket"
+          bash sdk/scripts/build_native.sh android
+          so_path="sdk/packages/pocket_flutter/android/src/main/jniLibs/arm64-v8a/libpocket_flutter.so"
+          test -s "$so_path"
+          stage="verify_syms"
+          nm -D --defined-only "$so_path" | awk '{print $NF}' | sort -u > "$RUNNER_TEMP/android-syms.txt"
+          while IFS= read -r sym; do
+            clean_sym="${sym#_}"
+            test -z "$clean_sym" && continue
+            grep -Fxq "$clean_sym" "$RUNNER_TEMP/android-syms.txt"
+          done < sdk/native/exported_symbols_apple.txt
+          stage="verify_debug_info"
+          if readelf -S "$so_path" | grep -q '\.debug_info'; then
+            echo "::error::libpocket_flutter.so contains unexpected .debug_info section" >&3
+            exit 1
+          fi
+          stage="verify_strings"
+          if strings -a "$so_path" | grep -E -q "$GITHUB_WORKSPACE|pocket-source|/home/runner"; then
+            echo "::error::libpocket_flutter.so contains remapped-out host workspace path strings" >&3
+            strings -a "$so_path" | grep -E "$GITHUB_WORKSPACE|pocket-source|/home/runner" | head -n 5 | sed -E "s|$GITHUB_WORKSPACE|<ws>|g; s|$HOME|<home>|g" >&3 || true
+            exit 1
+          fi
+          rm -f "$RUNNER_TEMP/android-syms.txt" "$log_file"
+          printf 'Built and verified Android arm64-v8a libpocket_flutter.so\n' >&3
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pocket-flutter-android-arm64
+          path: pocket-source/sdk/packages/pocket_flutter/android/src/main/jniLibs/arm64-v8a/libpocket_flutter.so
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Remove private source checkout
+        if: always()
+        run: rm -rf pocket-source
+
+  build-apple:
+    name: build-apple-ios-macos
+    needs: validate-source
+    runs-on: macos-15
+    environment: pocket-source-ci
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: PocketFlutter/Pocket
+          ref: ${{ needs.validate-source.outputs.source_sha }}
+          path: pocket-source
+          ssh-key: ${{ secrets.POCKET_SOURCE_SSH_KEY }}
+          persist-credentials: false
+
+      - name: Verify source checkout SHA
+        working-directory: pocket-source
+        env:
+          SOURCE_SHA: ${{ needs.validate-source.outputs.source_sha }}
+        run: |
+          if [[ "$(git rev-parse --verify HEAD 2>/dev/null)" != "$SOURCE_SHA" ]]; then
+            echo "::error::Source checkout does not match verified SHA"
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.1
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,aarch64-apple-darwin
+
+      - name: Build and verify iOS XCFramework and macOS static runtime
+        working-directory: pocket-source
+        run: |
+          exec 3>&1
+          log_file="$RUNNER_TEMP/apple-build.log"
+          stage="init"
+          trap 'rc=$?; echo "::error::Apple build failed at stage=$stage" >&3; if [[ -f "$log_file" ]]; then sed -E "s|$GITHUB_WORKSPACE|<ws>|g; s|$HOME|<home>|g; s|/Users/runner|<home>|g; s|PocketFlutter/Pocket|<private-repo>|g" "$log_file" | tail -n 20 >&3 || true; fi; rm -f "$log_file"' ERR
+          exec >"$log_file" 2>&1
+          stage="prepare_upstream"
+          python3 sdk/scripts/prepare_upstream.py
+          stage="cargo_fetch"
+          cargo fetch --locked --manifest-path sdk/native/Cargo.toml
+          prefix_cflags="-ffile-prefix-map=/Users/runner=/pocket -ffile-prefix-map=$HOME=/pocket -ffile-prefix-map=$GITHUB_WORKSPACE=/pocket -ffile-prefix-map=$GITHUB_WORKSPACE/pocket-source=/pocket -fmacro-prefix-map=/Users/runner=/pocket -fmacro-prefix-map=$HOME=/pocket -fmacro-prefix-map=$GITHUB_WORKSPACE=/pocket -fmacro-prefix-map=$GITHUB_WORKSPACE/pocket-source=/pocket"
+          export CFLAGS="$prefix_cflags"
+          export CFLAGS_aarch64_apple_ios="$prefix_cflags"
+          export CFLAGS_aarch64_apple_ios_sim="$prefix_cflags"
+          export CFLAGS_aarch64_apple_darwin="$prefix_cflags"
+          export CXXFLAGS="$prefix_cflags"
+          export CXXFLAGS_aarch64_apple_ios="$prefix_cflags"
+          export CXXFLAGS_aarch64_apple_ios_sim="$prefix_cflags"
+          export CXXFLAGS_aarch64_apple_darwin="$prefix_cflags"
+          export CARGO_PROFILE_RELEASE_LTO=false
+          export RUSTFLAGS="-C embed-bitcode=no --remap-path-prefix=/Users/runner=/pocket --remap-path-prefix=$HOME=/pocket --remap-path-prefix=$GITHUB_WORKSPACE=/pocket --remap-path-prefix=$GITHUB_WORKSPACE/pocket-source=/pocket"
+          stage="build_ios"
+          bash sdk/scripts/build_native.sh ios
+          stage="build_macos"
+          bash sdk/scripts/build_native.sh macos
+          stage="check_xcframework"
+          xcfw="sdk/packages/pocket_flutter/ios/pocket_flutter/Frameworks/PocketFlutter.xcframework"
+          ios_dev="$xcfw/ios-arm64/libpocket_flutter.a"
+          ios_sim="$xcfw/ios-arm64-simulator/libpocket_flutter.a"
+          mac_lib="sdk/packages/pocket_flutter/macos/Frameworks/libpocket_flutter.a"
+          test -s "$xcfw/Info.plist" && test -s "$ios_dev" && test -s "$ios_sim" && test -s "$mac_lib"
+          for archive in "$ios_dev" "$ios_sim" "$mac_lib"; do
+            stage="verify_syms"
+            nm --no-llvm-bc -gU "$archive" | awk '/_pocket_/{print $NF}' | sort -u > "$RUNNER_TEMP/apple-syms.txt"
+            while IFS= read -r sym; do
+              test -z "$sym" && continue
+              grep -Fxq "$sym" "$RUNNER_TEMP/apple-syms.txt"
+            done < sdk/native/exported_symbols_apple.txt
+            if nm --no-llvm-bc -u "$archive" | grep -q '_rust_eh_personality'; then
+              echo "::error::$archive has unresolved _rust_eh_personality" >&3
+              exit 1
+            fi
+            stage="verify_strings"
+            if strings -a "$archive" | grep -E -q "$GITHUB_WORKSPACE|pocket-source|/Users/runner"; then
+              echo "::error::$archive contains workspace path strings" >&3
+              strings -a "$archive" | grep -E "$GITHUB_WORKSPACE|pocket-source|/Users/runner" | head -n 5 | sed -E "s|$GITHUB_WORKSPACE|<ws>|g; s|$HOME|<home>|g; s|/Users/runner|<home>|g" >&3 || true
+              exit 1
+            fi
+          done
+          rm -f "$RUNNER_TEMP/apple-syms.txt"
+          stage="swift_dump"
+          swift package --package-path sdk/packages/pocket_flutter/ios/pocket_flutter dump-package
+          rm -f "$log_file"
+          printf 'Built and verified iOS XCFramework and macOS libpocket_flutter.a\n' >&3
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pocket-flutter-apple
+          path: |
+            pocket-source/sdk/packages/pocket_flutter/ios/pocket_flutter/Frameworks/PocketFlutter.xcframework
+            pocket-source/sdk/packages/pocket_flutter/macos/Frameworks/libpocket_flutter.a
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Remove private source checkout
+        if: always()
+        run: rm -rf pocket-source
+
+  export-and-verify:
+    name: export-and-verify
+    needs: [validate-source, build-android, build-apple]
+    runs-on: ubuntu-24.04
+    environment: pocket-source-ci
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: PocketFlutter/Pocket
+          ref: ${{ needs.validate-source.outputs.source_sha }}
+          path: pocket-source
+          ssh-key: ${{ secrets.POCKET_SOURCE_SSH_KEY }}
+          persist-credentials: false
+
+      - name: Verify source checkout SHA
+        working-directory: pocket-source
+        env:
+          SOURCE_SHA: ${{ needs.validate-source.outputs.source_sha }}
+        run: |
+          if [[ "$(git rev-parse --verify HEAD 2>/dev/null)" != "$SOURCE_SHA" ]]; then
+            echo "::error::Source checkout does not match verified SHA"
+            exit 1
+          fi
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: pocket-flutter-android-arm64
+          path: native-artifacts/android
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: pocket-flutter-apple
+          path: native-artifacts/apple
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.9
+
+      - name: Export precompiled Flutter Open-SDK and build release archive
+        env:
+          SDK_VERSION: ${{ needs.validate-source.outputs.version }}
+        run: |
+          exec 3>&1
+          trap 'echo "::error::Flutter Open-SDK export or anti-leak check failed" >&3' ERR
+          exec >/dev/null 2>&1
+          stage_dir="$GITHUB_WORKSPACE/flutter-open-sdk-stage/pocket-flutter-open-sdk-$SDK_VERSION"
+          release_dir="$GITHUB_WORKSPACE/release-assets"
+          mkdir -p "$stage_dir" "$release_dir"
+          ios_xcfw="$(find "$GITHUB_WORKSPACE/native-artifacts/apple" -type d -name 'PocketFlutter.xcframework' | head -n 1)"
+          mac_lib="$(find "$GITHUB_WORKSPACE/native-artifacts/apple" -type f -name 'libpocket_flutter.a' -path '*/macos/Frameworks/*' | head -n 1)"
+          if [[ -z "$mac_lib" ]]; then
+            mac_lib="$GITHUB_WORKSPACE/native-artifacts/apple/libpocket_flutter.a"
+          fi
+          android_so="$GITHUB_WORKSPACE/native-artifacts/android/libpocket_flutter.so"
+          test -n "$ios_xcfw" && test -n "$mac_lib" && test -s "$android_so"
+          bun pocket-source/sdk/scripts/export_flutter_sdk.ts \
+            --out="$stage_dir" \
+            --android-lib="$android_so" \
+            --ios-xcframework="$ios_xcfw" \
+            --macos-lib="$mac_lib"
+          archive_name="pocket-flutter-open-sdk-${SDK_VERSION}.tar.gz"
+          tar -C "$GITHUB_WORKSPACE/flutter-open-sdk-stage" -czf "$release_dir/$archive_name" "pocket-flutter-open-sdk-$SDK_VERSION"
+          (
+            cd "$release_dir"
+            sha256sum -- "$archive_name" > "$archive_name.sha256"
+            cp "$stage_dir/manifest.json" manifest.json
+            sha256sum -- "$archive_name" manifest.json > SHA256SUMS
+          )
+          printf 'Exported and archived %s\n' "$archive_name" >&3
+
+      - name: Remove private source checkout and intermediate native artifacts before Flutter verification
+        if: always()
+        run: rm -rf pocket-source native-artifacts flutter-open-sdk-stage
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.50.0"
+          channel: stable
+
+      - name: Verify exported Flutter Open-SDK in clean standalone Flutter app
+        env:
+          SDK_VERSION: ${{ needs.validate-source.outputs.version }}
+        run: |
+          set -euo pipefail
+          verify_dir="$GITHUB_WORKSPACE/verify-flutter-consumer"
+          sdk_extract="$verify_dir/extracted"
+          app_dir="$verify_dir/consumer_app"
+          mkdir -p "$sdk_extract" "$app_dir/lib"
+          tar -xzf "$GITHUB_WORKSPACE/release-assets/pocket-flutter-open-sdk-${SDK_VERSION}.tar.gz" -C "$sdk_extract"
+          exported_root="$sdk_extract/pocket-flutter-open-sdk-${SDK_VERSION}"
+          sed 's/^          //' > "$app_dir/pubspec.yaml" <<YAML
+          name: pocket_open_sdk_consumer_verify
+          description: Standalone Flutter consumer verification for exported Open-SDK.
+          publish_to: none
+          version: 1.0.0
+          environment:
+            sdk: ^3.9.2
+            flutter: '>=3.35.0'
+          dependencies:
+            flutter:
+              sdk: flutter
+            pocket_sdk:
+              path: $exported_root/sdk
+            pocket_flutter:
+              path: $exported_root/sdk/packages/pocket_flutter
+            pocket_bridge:
+              path: $exported_root/sdk/packages/pocket_bridge
+            pocket_services:
+              path: $exported_root/sdk/packages/pocket_services
+            pocket_updates:
+              path: $exported_root/sdk/packages/pocket_updates
+            pocket_archive:
+              path: $exported_root/sdk/packages/pocket_archive
+            pocket_system:
+              path: $exported_root/sdk/packages/pocket_system
+            pocket_diagnostics:
+              path: $exported_root/sdk/packages/pocket_diagnostics
+            pocket_dio:
+              path: $exported_root/sdk/packages/pocket_dio
+            pocket_audio:
+              path: $exported_root/sdk/packages/pocket_audio
+            pocket_clipboard:
+              path: $exported_root/sdk/packages/pocket_clipboard
+            pocket_file_picker:
+              path: $exported_root/sdk/packages/pocket_file_picker
+            pocket_package_info:
+              path: $exported_root/sdk/packages/pocket_package_info
+            pocket_permissions:
+              path: $exported_root/sdk/packages/pocket_permissions
+            pocket_platform:
+              path: $exported_root/sdk/packages/pocket_platform
+            pocket_hardware_core:
+              path: $exported_root/sdk/packages/pocket_hardware_core
+            pocket_hardware:
+              path: $exported_root/sdk/packages/pocket_hardware
+            pocket_biometrics:
+              path: $exported_root/sdk/packages/pocket_biometrics
+            pocket_bluetooth:
+              path: $exported_root/sdk/packages/pocket_bluetooth
+            pocket_camera:
+              path: $exported_root/sdk/packages/pocket_camera
+            pocket_location:
+              path: $exported_root/sdk/packages/pocket_location
+            pocket_sensors:
+              path: $exported_root/sdk/packages/pocket_sensors
+            pocket_weather:
+              path: $exported_root/sdk/packages/pocket_weather
+            pocket_sync:
+              path: $exported_root/sdk/packages/pocket_sync
+            pocket_live2d:
+              path: $exported_root/sdk/packages/pocket_live2d
+          YAML
+          sed 's/^          //' > "$app_dir/lib/main.dart" <<'DART'
+          import 'package:flutter/material.dart';
+          import 'package:pocket_archive/pocket_archive.dart';
+          import 'package:pocket_hardware/pocket_hardware.dart';
+          import 'package:pocket_platform/pocket_platform.dart';
+          import 'package:pocket_sdk/pocket_sdk.dart';
+
+          void main() {
+            const config = PocketAppConfig(appId: 'com.example.verify');
+            runApp(
+              MaterialApp(
+                home: Scaffold(
+                  body: Text(
+                    '${config.appId}:$PocketNativeArchive:$HardwarePlugin:$PocketPlatformPlugin',
+                  ),
+                ),
+              ),
+            );
+          }
+          DART
+          (
+            cd "$app_dir"
+            flutter pub get
+            flutter analyze --no-fatal-infos --no-fatal-warnings
+          )
+          rm -rf "$verify_dir"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pocket-flutter-open-sdk-release
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish Flutter Open-SDK Release & Git Repo
+    needs: [validate-source, export-and-verify]
+    if: >-
+      !cancelled() &&
+      inputs.publish_release &&
+      needs.validate-source.result == 'success' &&
+      needs.export-and-verify.result == 'success'
+    runs-on: ubuntu-24.04
+    environment: pocket-source-ci
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ needs.validate-source.outputs.tag }}
+      SDK_VERSION: ${{ needs.validate-source.outputs.version }}
+      POCKET_OPEN_SDK_PUSH_SSH_KEY: ${{ secrets.POCKET_OPEN_SDK_PUSH_SSH_KEY }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: pocket-flutter-open-sdk-release
+          path: release
+
+      - name: Publish GitHub Release and mirror sanitized snapshot to PocketFlutter/pocket-open-sdk
+        run: |
+          set -euo pipefail
+          cd release
+          matching_refs="$(gh api "repos/$GH_REPO/git/matching-refs/tags/$RELEASE_TAG" --jq '.[].ref')"
+          if grep -Fxq "refs/tags/$RELEASE_TAG" <<<"$matching_refs" || gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "::error::Tag or release $RELEASE_TAG already exists"
+            exit 1
+          fi
+          archive="pocket-flutter-open-sdk-${SDK_VERSION}.tar.gz"
+          test -s "$archive"
+          test -s "$archive.sha256"
+          test -s SHA256SUMS
+          test -s manifest.json
+          sha256sum -c "$archive.sha256"
+          sha256sum -c SHA256SUMS
+
+          sed 's/^          //' > "$RUNNER_TEMP/flutter-release-notes.md" <<EOF
+          # Pocket Flutter Host Open SDK ${SDK_VERSION}
+
+          Precompiled Flutter host SDK packages and native rendering libraries (zero private engine source included).
+
+          ## Included Native Runtimes
+
+          - Android \`arm64-v8a\`: \`sdk/packages/pocket_flutter/android/src/main/jniLibs/arm64-v8a/libpocket_flutter.so\`
+          - iOS \`15.0+\` (\`arm64\` device & \`arm64\` simulator): \`sdk/packages/pocket_flutter/ios/pocket_flutter/Frameworks/PocketFlutter.xcframework\`
+          - macOS \`12.0+\` \`arm64\`: \`sdk/packages/pocket_flutter/macos/Frameworks/libpocket_flutter.a\`
+
+          ## Consumption Options
+
+          1. **Public Git Mirror (\`pubspec.yaml\`)**:
+
+          \`\`\`yaml
+          dependencies:
+            pocket_sdk:
+              git:
+                url: https://github.com/PocketFlutter/pocket-open-sdk.git
+                path: sdk
+                ref: sdk-v${SDK_VERSION}
+          \`\`\`
+
+          2. **Offline Archive (\`${archive}\`)**: extract and reference \`path: .../pocket-flutter-open-sdk-${SDK_VERSION}/sdk\`.
+
+          Distribution build: [Action ${GITHUB_RUN_ID}](https://github.com/${GH_REPO}/actions/runs/${GITHUB_RUN_ID}).
+          EOF
+
+          gh release create "$RELEASE_TAG" ./* \
+            --target "$GITHUB_SHA" \
+            --title "Pocket Flutter Open SDK ${SDK_VERSION}" \
+            --notes-file "$RUNNER_TEMP/flutter-release-notes.md" \
+            --latest=false
+          rm -f "$RUNNER_TEMP/flutter-release-notes.md"
+
+          snap_dir="$RUNNER_TEMP/open-sdk-snapshot"
+          repo_dir="$RUNNER_TEMP/open-sdk-repo"
+          mkdir -p "$snap_dir" "$repo_dir"
+          tar -xzf "$archive" -C "$snap_dir"
+          exported_root="$snap_dir/pocket-flutter-open-sdk-${SDK_VERSION}"
+
+          key_file="$RUNNER_TEMP/open-sdk-deploy-key"
+          known_hosts="$RUNNER_TEMP/known-hosts"
+          (
+            umask 077
+            printf '%s\n' "$POCKET_OPEN_SDK_PUSH_SSH_KEY" > "$key_file"
+          )
+          ssh-keyscan github.com > "$known_hosts" 2>/dev/null
+          export GIT_SSH_COMMAND="ssh -i $key_file -o UserKnownHostsFile=$known_hosts -o IdentitiesOnly=yes"
+          remote="git@github.com:PocketFlutter/pocket-open-sdk.git"
+
+          if git ls-remote --heads "$remote" main | grep -q 'refs/heads/main'; then
+            git clone --depth 1 --branch main "$remote" "$repo_dir"
+            git -C "$repo_dir" rm -rfq --ignore-unmatch .
+          else
+            git init -b main "$repo_dir"
+            git -C "$repo_dir" remote add origin "$remote"
+          fi
+
+          cp -a "$exported_root/." "$repo_dir/"
+          git -C "$repo_dir" config user.name "Pocket Release Bot"
+          git -C "$repo_dir" config user.email "releases@pocketflutter.invalid"
+          git -C "$repo_dir" add -A
+          if ! git -C "$repo_dir" diff --cached --quiet; then
+            git -C "$repo_dir" commit -m "Release Pocket Flutter Open SDK ${SDK_VERSION}"
+          fi
+          git -C "$repo_dir" tag -f "v${SDK_VERSION}"
+          git -C "$repo_dir" tag -f "sdk-v${SDK_VERSION}"
+          git -C "$repo_dir" push origin main
+          git -C "$repo_dir" push -f origin "refs/tags/v${SDK_VERSION}" "refs/tags/sdk-v${SDK_VERSION}"
+          rm -rf "$snap_dir" "$repo_dir" "$key_file" "$known_hosts"
+
+          anon_check="$RUNNER_TEMP/anon-open-sdk-check"
+          git -c http.extraheader= clone --depth 1 --branch "sdk-v${SDK_VERSION}" "https://github.com/PocketFlutter/pocket-open-sdk.git" "$anon_check"
+          test -s "$anon_check/sdk/packages/pocket_flutter/android/src/main/jniLibs/arm64-v8a/libpocket_flutter.so"
+          test -s "$anon_check/sdk/packages/pocket_flutter/ios/pocket_flutter/Frameworks/PocketFlutter.xcframework/Info.plist"
+          test -s "$anon_check/sdk/packages/pocket_flutter/macos/Frameworks/libpocket_flutter.a"
+          rm -rf "$anon_check"

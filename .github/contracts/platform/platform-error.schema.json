@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pocketjs.dev/schema/platform/platform-error-1.json",
+  "title": "Pocket Platform Error",
+  "description": "Normalized error envelope shared across Pocket Open Platform HTTP endpoints, JS controllers, and Flutter host admission boundaries.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "code",
+    "message",
+    "retryable"
+  ],
+  "properties": {
+    "code": {
+      "type": "string",
+      "enum": [
+        "unauthorized",
+        "unsupported_target",
+        "conflict",
+        "revoked",
+        "rate_limited",
+        "offline",
+        "launch_permit_required",
+        "launch_permit_invalid",
+        "launch_permit_expired",
+        "launch_permit_digest_mismatch",
+        "launch_permit_epoch_stale",
+        "platform_catalog_app_id",
+        "platform_catalog_format",
+        "platform_catalog_digest",
+        "platform_catalog_uri",
+        "platform_catalog_trust_tier",
+        "platform_catalog_schema",
+        "platform_catalog_duplicate_app",
+        "platform_catalog_encoding",
+        "platform_catalog_key_revoked",
+        "platform_catalog_key_unknown",
+        "platform_catalog_key_expired",
+        "platform_catalog_key_scope",
+        "platform_catalog_signature",
+        "platform_catalog_package_revoked",
+        "platform_catalog_state",
+        "platform_catalog_conflict",
+        "platform_catalog_epoch_rollback",
+        "platform_catalog_epoch",
+        "platform_catalog_policy_schema",
+        "platform_catalog_policy_time",
+        "platform_catalog_policy_expired",
+        "third_party_worker_disabled",
+        "release_revoked"
+      ]
+    },
+    "message": {
+      "type": "string",
+      "minLength": 1
+    },
+    "retryable": {
+      "type": "boolean"
+    }
+  }
+}

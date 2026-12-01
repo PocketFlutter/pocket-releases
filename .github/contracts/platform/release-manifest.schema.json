@@ -1,0 +1,179 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pocketjs.dev/schema/platform/release-manifest-1.json",
+  "title": "Pocket Platform Release Submission Manifest",
+  "description": "Frozen submission snapshot produced by build/review tooling before platform approval and signing.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "appId",
+    "buildSource",
+    "packageDigest",
+    "abi",
+    "routes",
+    "capabilities",
+    "domains",
+    "privacy"
+  ],
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "schemaVersion": {
+      "type": "integer",
+      "const": 1,
+      "default": 1
+    },
+    "appId": {
+      "type": "string",
+      "pattern": "^3p\\.[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+      "description": "Third-party mini-app identifier."
+    },
+    "buildSource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sourceDigest",
+        "lockfileDigest",
+        "compilerVersion"
+      ],
+      "properties": {
+        "sourceDigest": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "lockfileDigest": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "compilerVersion": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sdkVersion": {
+          "type": "string",
+          "minLength": 1
+        },
+        "gitCommit": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "packageDigest": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$",
+      "description": "Lowercase 64-character hex SHA-256 digest of the compiled package payload."
+    },
+    "abi": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Target QuickJS / Pocket runtime ABI identifier."
+    },
+    "routes": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "path"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "path": {
+            "type": "string",
+            "minLength": 1
+          },
+          "paramsSchema": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    "capabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "requires",
+        "optional"
+      ],
+      "properties": {
+        "requires": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "optional": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "purposes": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "domains": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "https"
+      ],
+      "properties": {
+        "https": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "worker": {
+          "type": "array",
+          "maxItems": 0,
+          "items": {
+            "type": "string"
+          },
+          "description": "Third-party Worker domains are disabled in P0."
+        }
+      }
+    },
+    "privacy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "policyUrl",
+        "dataTypes"
+      ],
+      "properties": {
+        "policyUrl": {
+          "type": "string",
+          "format": "uri"
+        },
+        "dataTypes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "contactEmail": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  }
+}
