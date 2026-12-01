@@ -259,7 +259,8 @@ jobs:
           export CXXFLAGS_aarch64_apple_ios="$prefix_cflags"
           export CXXFLAGS_aarch64_apple_ios_sim="$prefix_cflags"
           export CXXFLAGS_aarch64_apple_darwin="$prefix_cflags"
-          export RUSTFLAGS="--remap-path-prefix=/Users/runner=/pocket --remap-path-prefix=$HOME=/pocket --remap-path-prefix=$GITHUB_WORKSPACE=/pocket --remap-path-prefix=$GITHUB_WORKSPACE/pocket-source=/pocket"
+          export CARGO_PROFILE_RELEASE_LTO=false
+          export RUSTFLAGS="-C embed-bitcode=no --remap-path-prefix=/Users/runner=/pocket --remap-path-prefix=$HOME=/pocket --remap-path-prefix=$GITHUB_WORKSPACE=/pocket --remap-path-prefix=$GITHUB_WORKSPACE/pocket-source=/pocket"
           stage="build_ios"
           bash sdk/scripts/build_native.sh ios
           stage="build_macos"
