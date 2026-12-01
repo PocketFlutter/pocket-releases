@@ -52,6 +52,7 @@ jobs:
           path: pocket-source
           ssh-key: ${{ secrets.POCKET_SOURCE_SSH_KEY }}
           persist-credentials: false
+          show-progress: false
           fetch-depth: 0
 
       - name: Verify ancestry on PocketFlutter/Pocket main
@@ -59,9 +60,10 @@ jobs:
         env:
           SOURCE_SHA: ${{ steps.inputs.outputs.sha }}
         run: |
-          if [[ "$(git rev-parse --verify HEAD 2>/dev/null)" != "$SOURCE_SHA" ]] ||
+          if git symbolic-ref -q HEAD >/dev/null ||
+             [[ "$(git rev-parse --verify HEAD 2>/dev/null)" != "$SOURCE_SHA" ]] ||
              ! git merge-base --is-ancestor "$SOURCE_SHA" refs/remotes/origin/main >/dev/null 2>&1; then
-            echo "::error::Source SHA must match checkout HEAD and belong to PocketFlutter/Pocket main"
+            echo "::error::Source SHA must match detached checkout HEAD and belong to PocketFlutter/Pocket main"
             exit 1
           fi
 
@@ -77,9 +79,12 @@ jobs:
       - name: Verify registry conformance and installer tests
         working-directory: pocket-source
         run: |
+          exec 3>&1
+          trap 'echo "::error::Verify registry conformance and installer tests failed" >&3' ERR
+          exec >/dev/null 2>&1
           (
             cd sdk
-            npm install --ignore-scripts --legacy-peer-deps --no-audit --no-fund >/dev/null 2>&1
+            npm install --ignore-scripts --legacy-peer-deps --no-audit --no-fund
           )
           bun sdk/scripts/check_registry_conformance.ts
           bun test sdk/scripts/tests/package_registry.test.ts sdk/scripts/tests/package_installer_safety.test.ts
@@ -88,13 +93,21 @@ jobs:
         working-directory: pocket-source
         env:
           POCKET_REGISTRY_SIGNING_KEY: ${{ secrets.POCKET_REGISTRY_SIGNING_KEY }}
+          SOURCE_SHA: ${{ steps.inputs.outputs.sha }}
         run: |
+          signing_key="$POCKET_REGISTRY_SIGNING_KEY"
+          unset POCKET_REGISTRY_SIGNING_KEY
+          exec 3>&1
+          trap 'echo "::error::Build and verify Ed25519-signed package registry failed" >&3' ERR
+          exec >/dev/null 2>&1
           set -euo pipefail
           KEY_FILE="$RUNNER_TEMP/registry-key.json"
+          trap 'rm -f "$KEY_FILE"' EXIT
           (
             umask 077
-            printf '%s' "$POCKET_REGISTRY_SIGNING_KEY" > "$KEY_FILE"
+            printf '%s' "$signing_key" > "$KEY_FILE"
           )
+          unset signing_key
           OUT_DIR="$GITHUB_WORKSPACE/pages-dist"
           bun sdk/pocket.ts registry build \
             --out="$OUT_DIR" \
@@ -102,7 +115,7 @@ jobs:
             --github-base-url="https://pocketflutter.github.io/pocket-releases"
           rm -f "$KEY_FILE"
 
-          bun --input-type=module - "$OUT_DIR" <<'JS'
+          summary_line="$(bun --input-type=module - "$OUT_DIR" <<'JS'
           import { createHash, createPublicKey, verify as cryptoVerify } from "node:crypto";
           import { existsSync, readFileSync, statSync } from "node:fs";
           import { join } from "node:path";
@@ -131,8 +144,11 @@ jobs:
             const sha = createHash("sha256").update(readFileSync(tgzPath)).digest("hex");
             if (sha !== pkg.tarballSha256) throw new Error(`SHA-256 mismatch for ${pkg.slug}`);
           }
-          console.log(`Verified Ed25519 signed index and all ${doc.totalPackages} tarballs (SDK v${doc.sdkVersion}).`);
+          process.stdout.write(`Verified Ed25519 signed index and all ${doc.totalPackages} tarballs (SDK v${doc.sdkVersion}).`);
           JS
+          )"
+          printf '%s\n' "$summary_line" >&3
+          printf -- '- **Signed registry**: %s (`%s`)\n' "$summary_line" "$SOURCE_SHA" >> "$GITHUB_STEP_SUMMARY"
 
           cat > "$OUT_DIR/index.html" <<'HTML'
           <!doctype html>
@@ -153,14 +169,16 @@ jobs:
           HTML
 
       - uses: actions/configure-pages@v5
+        if: inputs.deploy_pages
 
       - uses: actions/upload-pages-artifact@v3
+        if: inputs.deploy_pages
         with:
           path: pages-dist
 
       - name: Remove private source checkout and signing key
         if: always()
-        run: rm -rf pocket-source "$RUNNER_TEMP/registry-key.json"
+        run: rm -rf pocket-source pages-dist "$RUNNER_TEMP/registry-key.json"
 
   deploy:
     name: Deploy Registry to GitHub Pages

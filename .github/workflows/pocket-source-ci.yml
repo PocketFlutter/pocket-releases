@@ -33,12 +33,16 @@ on:
         description: Give the pinned source SHA its own concurrency queue
         default: false
         type: boolean
+      require_status_report:
+        description: Require POCKET_SOURCE_STATUS_TOKEN and fail if source commit status cannot be published
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
 concurrency:
-  group: pocket-source-ci-${{ github.ref }}${{ inputs.run_visual_regression && '-visual' || '' }}${{ inputs.isolate_source_queue && format('-{0}', inputs.source_sha) || '' }}
+  group: pocket-source-ci-${{ github.ref }}${{ inputs.run_visual_regression && '-visual' || '' }}${{ inputs.run_draw_list_benchmark && '-draw-list' || '' }}${{ inputs.isolate_source_queue && format('-{0}', inputs.source_sha) || '' }}
   cancel-in-progress: false
 
 defaults:
@@ -46,11 +50,17 @@ defaults:
     shell: bash
 
 jobs:
-  architecture-and-rust:
-    name: architecture-and-rust
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.run_draw_list_benchmark && !inputs.run_visual_regression
+  verify-source:
+    name: verify-source
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     environment: pocket-source-ci
+    outputs:
+      source_sha: ${{ steps.gate.outputs.source_sha }}
+      source_ref_label: ${{ steps.gate.outputs.source_ref_label }}
+      source_mode: ${{ steps.gate.outputs.source_mode }}
+      status_context: ${{ steps.gate.outputs.status_context }}
     steps:
       - &validate_source_inputs
         name: Validate source SHA, optional branch, and credential availability
@@ -60,6 +70,8 @@ jobs:
           SOURCE_BRANCH: ${{ inputs.source_branch }}
           VISUAL_BASELINE_SHA: ${{ inputs.visual_baseline_sha }}
           SOURCE_KEY_AVAILABLE: ${{ secrets.POCKET_SOURCE_SSH_KEY != '' }}
+          STATUS_TOKEN_AVAILABLE: ${{ secrets.POCKET_SOURCE_STATUS_TOKEN != '' }}
+          REQUIRE_STATUS_REPORT: ${{ inputs.require_status_report }}
           RUN_DRAW_LIST_BENCHMARK: ${{ inputs.run_draw_list_benchmark }}
           RUN_VISUAL_REGRESSION: ${{ inputs.run_visual_regression }}
         run: |
@@ -68,22 +80,30 @@ jobs:
             exit 1
           fi
           [[ "$SOURCE_KEY_AVAILABLE" == true ]] || { echo "::error::Missing POCKET_SOURCE_SSH_KEY"; exit 1; }
+          if [[ "$REQUIRE_STATUS_REPORT" == true && "$STATUS_TOKEN_AVAILABLE" != true ]]; then
+            echo "::error::Missing POCKET_SOURCE_STATUS_TOKEN required when require_status_report=true"
+            exit 1
+          fi
           [[ "$SOURCE_SHA" =~ ^[0-9a-fA-F]{40}$ ]] || { echo "::error::Expected a 40-character hexadecimal source SHA"; exit 1; }
           if [[ -n "$VISUAL_BASELINE_SHA" && ! "$VISUAL_BASELINE_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
             echo "::error::Expected a 40-character hexadecimal visual_baseline_sha"
             exit 1
           fi
           if [[ -n "$SOURCE_BRANCH" ]]; then
-            if [[ "$SOURCE_BRANCH" == "main" || "$SOURCE_BRANCH" == -* || "$SOURCE_BRANCH" == refs/* || "$SOURCE_BRANCH" == origin/* || "$SOURCE_BRANCH" == pull/* || "$SOURCE_BRANCH" == pr/* ]] ||
-               ! git check-ref-format --branch "$SOURCE_BRANCH" >/dev/null 2>&1 ||
+            case "$SOURCE_BRANCH" in
+              main|HEAD|-*|@*|refs/*|origin/*|pull/*|pr/*)
+                echo "::error::source_branch must be a valid non-main canonical branch name (fork PR refs rejected)"
+                exit 1
+                ;;
+            esac
+            if ! git check-ref-format --branch "$SOURCE_BRANCH" >/dev/null 2>&1 ||
                ! git check-ref-format "refs/remotes/origin/$SOURCE_BRANCH" >/dev/null 2>&1; then
               echo "::error::source_branch must be a valid non-main canonical branch name (fork PR refs rejected)"
               exit 1
             fi
           fi
 
-      - &checkout_source
-        name: Checkout private Pocket source
+      - name: Checkout private Pocket source for ref verification
         uses: actions/checkout@v7
         with:
           repository: PocketFlutter/Pocket
@@ -91,19 +111,22 @@ jobs:
           path: pocket-source
           ssh-key: ${{ secrets.POCKET_SOURCE_SSH_KEY }}
           persist-credentials: false
+          show-progress: false
           fetch-depth: 0
 
-      - &verify_source_ancestry
-        name: Verify pinned SHA and canonical source ancestry or branch tip
+      - name: Verify detached SHA and canonical main ancestry or exact branch tip
+        id: gate
         working-directory: ${{ github.workspace }}/pocket-source
         env:
           SOURCE_SHA: ${{ inputs.source_sha }}
           SOURCE_BRANCH: ${{ inputs.source_branch }}
           VISUAL_BASELINE_SHA: ${{ inputs.visual_baseline_sha }}
+          RUN_DRAW_LIST_BENCHMARK: ${{ inputs.run_draw_list_benchmark }}
+          RUN_VISUAL_REGRESSION: ${{ inputs.run_visual_regression }}
         run: |
           expected="${SOURCE_SHA,,}"
-          if [[ "$(git rev-parse --verify HEAD 2>/dev/null)" != "$expected" ]]; then
-            echo "::error::Source SHA must match checkout HEAD"
+          if git symbolic-ref -q HEAD >/dev/null || [[ "$(git rev-parse --verify HEAD 2>/dev/null)" != "$expected" ]]; then
+            echo "::error::Source SHA must match detached checkout HEAD"
             exit 1
           fi
           if [[ -z "$SOURCE_BRANCH" ]]; then
@@ -111,10 +134,125 @@ jobs:
               echo "::error::Source SHA must match checkout HEAD and be an ancestor of canonical source main"
               exit 1
             fi
+            ref_label="main"
           else
             remote_ref="refs/remotes/origin/$SOURCE_BRANCH"
             if [[ "$(git rev-parse --verify "${remote_ref}^{commit}" 2>/dev/null)" != "$expected" ]]; then
               echo "::error::Source SHA must equal the exact remote tracking branch HEAD on canonical PocketFlutter/Pocket"
+              exit 1
+            fi
+            ref_label="branch:${SOURCE_BRANCH}"
+          fi
+          if [[ -n "$VISUAL_BASELINE_SHA" ]]; then
+            baseline_expected="${VISUAL_BASELINE_SHA,,}"
+            if [[ "$(git rev-parse --verify "${baseline_expected}^{commit}" 2>/dev/null)" != "$baseline_expected" ]] ||
+               ! git merge-base --is-ancestor "$baseline_expected" refs/remotes/origin/main >/dev/null 2>&1; then
+              echo "::error::visual_baseline_sha must be an ancestor of canonical source main"
+              exit 1
+            fi
+          fi
+          if [[ "$RUN_DRAW_LIST_BENCHMARK" == true ]]; then
+            source_mode="draw-list-benchmark"
+            status_context="pocket-releases/draw-list-benchmark"
+          elif [[ "$RUN_VISUAL_REGRESSION" == true ]]; then
+            source_mode="visual-regression"
+            status_context="pocket-releases/visual-regression"
+          else
+            source_mode="ci"
+            status_context="pocket-releases/pocket-source-ci"
+          fi
+          {
+            printf 'source_sha=%s\n' "$expected"
+            printf 'source_ref_label=%s\n' "$ref_label"
+            printf 'source_mode=%s\n' "$source_mode"
+            printf 'status_context=%s\n' "$status_context"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Publish pending commit status to PocketFlutter/Pocket
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ secrets.POCKET_SOURCE_STATUS_TOKEN }}
+          SOURCE_REPO: PocketFlutter/Pocket
+          SOURCE_SHA: ${{ steps.gate.outputs.source_sha }}
+          SOURCE_MODE: ${{ steps.gate.outputs.source_mode }}
+          STATUS_CONTEXT: ${{ steps.gate.outputs.status_context }}
+          RUN_VECTOR_BENCHMARKS: ${{ inputs.run_vector_benchmarks }}
+          REQUIRE_STATUS_REPORT: ${{ inputs.require_status_report }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then
+            if [[ "$REQUIRE_STATUS_REPORT" == true ]]; then
+              echo "::error::Missing POCKET_SOURCE_STATUS_TOKEN required when require_status_report=true"
+              exit 1
+            fi
+            exit 0
+          fi
+          exec 3>&1
+          trap 'echo "::error::Failed to publish pending commit status to PocketFlutter/Pocket" >&3' ERR
+          exec >/dev/null 2>&1
+          gh api --method POST "repos/${SOURCE_REPO}/statuses/${SOURCE_SHA}" \
+            -f state=pending \
+            -f target_url="$RUN_URL" \
+            -f description="Running centralized Pocket checks (${SOURCE_MODE})" \
+            -f context="$STATUS_CONTEXT"
+          if [[ "$SOURCE_MODE" == "ci" && "$RUN_VECTOR_BENCHMARKS" == true ]]; then
+            gh api --method POST "repos/${SOURCE_REPO}/statuses/${SOURCE_SHA}" \
+              -f state=pending \
+              -f target_url="$RUN_URL" \
+              -f description="Running centralized vector & SVG benchmarks" \
+              -f context="pocket-releases/vector-benchmarks"
+          fi
+
+      - &cleanup_source
+        name: Remove private source checkout
+        if: always()
+        working-directory: ${{ github.workspace }}
+        run: |
+          git -C pocket-source worktree remove --force "$GITHUB_WORKSPACE/pocket-source-baseline" 2>/dev/null || true
+          rm -rf pocket-source pocket-source-baseline pocket-visual-baseline pocket-visual-candidate pocket-visual-native-baseline pocket-visual-native-candidate pocket-visual-report "$RUNNER_TEMP"/pocket-studio-upgrade-diagnostics /tmp/pocket-native-* /tmp/native-test-build.jsonl /tmp/svg-fidelity-fixtures.json /tmp/flutter-bench.log /tmp/pocket-e2e-real-* 2>/dev/null || true
+
+  architecture-and-rust:
+    name: architecture-and-rust
+    needs: verify-source
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.run_draw_list_benchmark && !inputs.run_visual_regression
+    runs-on: ubuntu-24.04
+    environment: pocket-source-ci
+    steps:
+      - *validate_source_inputs
+
+      - &checkout_source
+        name: Checkout private Pocket source
+        uses: actions/checkout@v7
+        with:
+          repository: PocketFlutter/Pocket
+          ref: ${{ needs.verify-source.outputs.source_sha }}
+          path: pocket-source
+          ssh-key: ${{ secrets.POCKET_SOURCE_SSH_KEY }}
+          persist-credentials: false
+          show-progress: false
+          fetch-depth: 0
+
+      - &verify_pinned_checkout
+        name: Verify pinned SHA and canonical source reachability
+        working-directory: ${{ github.workspace }}/pocket-source
+        env:
+          EXPECTED_SHA: ${{ needs.verify-source.outputs.source_sha }}
+          SOURCE_BRANCH: ${{ inputs.source_branch }}
+          VISUAL_BASELINE_SHA: ${{ inputs.visual_baseline_sha }}
+        run: |
+          if git symbolic-ref -q HEAD >/dev/null || [[ "$(git rev-parse --verify HEAD 2>/dev/null)" != "$EXPECTED_SHA" ]]; then
+            echo "::error::Checkout HEAD does not match verified source SHA"
+            exit 1
+          fi
+          if [[ -z "$SOURCE_BRANCH" ]]; then
+            if ! git merge-base --is-ancestor "$EXPECTED_SHA" refs/remotes/origin/main >/dev/null 2>&1; then
+              echo "::error::Verified source SHA must remain an ancestor of canonical source main"
+              exit 1
+            fi
+          else
+            remote_ref="refs/remotes/origin/$SOURCE_BRANCH"
+            if ! git merge-base --is-ancestor "$EXPECTED_SHA" "$remote_ref" >/dev/null 2>&1; then
+              echo "::error::Verified source SHA is no longer reachable from canonical PocketFlutter/Pocket branch"
               exit 1
             fi
           fi
@@ -273,18 +411,13 @@ jobs:
         run: |
           printf -- '- **%s**: %s\n' "$LANE_NAME" "$JOB_STATUS" >> "$GITHUB_STEP_SUMMARY"
 
-      - &cleanup_source
-        name: Remove private source checkout
-        if: always()
-        working-directory: ${{ github.workspace }}
-        run: |
-          git -C pocket-source worktree remove --force "$GITHUB_WORKSPACE/pocket-source-baseline" 2>/dev/null || true
-          rm -rf pocket-source pocket-source-baseline pocket-visual-baseline pocket-visual-candidate pocket-visual-native-baseline pocket-visual-native-candidate pocket-visual-report "$RUNNER_TEMP"/pocket-studio-upgrade-diagnostics /tmp/pocket-native-* /tmp/native-test-build.jsonl /tmp/svg-fidelity-fixtures.json /tmp/flutter-bench.log /tmp/pocket-e2e-real-* 2>/dev/null || true
+      - *cleanup_source
 
   studio-upgrade-windows:
     name: studio-upgrade-windows
+    needs: verify-source
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.run_draw_list_benchmark && !inputs.run_visual_regression
-    runs-on: windows-latest
+    runs-on: windows-2022
     timeout-minutes: 10
     environment: pocket-source-ci
     defaults:
@@ -296,7 +429,7 @@ jobs:
 
       - *checkout_source
 
-      - *verify_source_ancestry
+      - *verify_pinned_checkout
 
       - uses: actions/setup-node@v7
         with:
@@ -351,6 +484,7 @@ jobs:
 
   js-sdk-and-guest:
     name: js-sdk-and-guest
+    needs: verify-source
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.run_draw_list_benchmark && !inputs.run_visual_regression
     runs-on: ubuntu-24.04
     environment: pocket-source-ci
@@ -359,7 +493,7 @@ jobs:
 
       - *checkout_source
 
-      - *verify_source_ancestry
+      - *verify_pinned_checkout
 
       - uses: actions/setup-node@v7
         with:
@@ -418,10 +552,10 @@ jobs:
           exec 3>&1
           exec >/dev/null 2>&1
           if bun scripts/test_js.ts "${suites[@]}"; then
-            echo "PASS: ${suites[*]}" >&3
+            echo "PASS: Surfaces launch permit suite" >&3
             printf -- '- **Surfaces launch permit suite**: PASS\n' >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "::error::FAIL: ${suites[*]}" >&3
+            echo "::error::FAIL: Surfaces launch permit suite" >&3
             printf -- '- **Surfaces launch permit suite**: FAIL\n' >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
@@ -429,29 +563,31 @@ jobs:
       - name: Verify interactive back gesture JS suites
         working-directory: pocket-source/sdk
         run: |
-          suites=(
-            packages/pocket_ui/test/back_navigation.test.ts
-            tests/route_transition_back_gesture.test.ts
-            tests/system_surfaces_back_gesture.test.ts
+          entries=(
+            "Interactive back navigation (ui):packages/pocket_ui/test/back_navigation.test.ts"
+            "Interactive back gesture (router):tests/route_transition_back_gesture.test.ts"
+            "Interactive back gesture (surfaces):tests/system_surfaces_back_gesture.test.ts"
           )
           exec 3>&1
           exec >/dev/null 2>&1
           failed=0
-          for suite in "${suites[@]}"; do
+          for entry in "${entries[@]}"; do
+            label="${entry%%:*}"
+            suite="${entry#*:}"
             if [[ ! -f "$suite" ]]; then
-              echo "SKIP: $suite not present in pinned source" >&3
-              printf -- '- **%s**: SKIP\n' "$suite" >> "$GITHUB_STEP_SUMMARY"
+              echo "SKIP: $label not present in pinned source" >&3
+              printf -- '- **%s**: SKIP\n' "$label" >> "$GITHUB_STEP_SUMMARY"
               continue
             fi
             rc=0
             if bun scripts/test_js.ts "$suite" >/tmp/back-gesture-suite.log 2>&1; then
-              echo "PASS: $suite" >&3
-              printf -- '- **%s**: PASS\n' "$suite" >> "$GITHUB_STEP_SUMMARY"
+              echo "PASS: $label" >&3
+              printf -- '- **%s**: PASS\n' "$label" >> "$GITHUB_STEP_SUMMARY"
             else
               rc=$?
-              echo "::error::FAIL: $suite (exit=$rc)" >&3
-              grep -oE '[0-9]+ (pass|fail)|Ran [0-9]+ tests|(SyntaxError|ReferenceError|TypeError|ResolveMessage):|Cannot find (package|module) "[^"]+"|(Expected|Received): .*' /tmp/back-gesture-suite.log | head -n 12 >&3 || true
-              printf -- '- **%s**: FAIL (exit=%d)\n' "$suite" "$rc" >> "$GITHUB_STEP_SUMMARY"
+              echo "::error::FAIL: $label (exit=$rc)" >&3
+              grep -oE '[0-9]+ (pass|fail)|Ran [0-9]+ tests' /tmp/back-gesture-suite.log | head -n 6 >&3 || true
+              printf -- '- **%s**: FAIL (exit=%d)\n' "$label" "$rc" >> "$GITHUB_STEP_SUMMARY"
               failed=1
             fi
             rm -f /tmp/back-gesture-suite.log
@@ -491,6 +627,9 @@ jobs:
           trap 'echo "::error::Build native probe and bytecode compiler failed" >&3' ERR
           exec >/dev/null 2>&1
           cargo build --locked --release --manifest-path sdk/native/Cargo.toml --bin pocket_probe --bin pocketjs_bytecode
+          mkdir -p sdk/native/target/debug
+          ln -sf ../release/pocket_probe sdk/native/target/debug/pocket_probe
+          ln -sf ../release/pocketjs_bytecode sdk/native/target/debug/pocketjs_bytecode
 
       - name: Fetch pinned official Hiyori sample resources
         uses: actions/checkout@v7
@@ -593,6 +732,7 @@ jobs:
 
   flutter-host-fonts-minimum-sdk:
     name: flutter-host-fonts-dart-3.9.2
+    needs: verify-source
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.run_draw_list_benchmark && !inputs.run_visual_regression
     runs-on: ubuntu-24.04
     environment: pocket-source-ci
@@ -601,7 +741,7 @@ jobs:
 
       - *checkout_source
 
-      - *verify_source_ancestry
+      - *verify_pinned_checkout
 
       - uses: subosito/flutter-action@v2
         with:
@@ -624,6 +764,7 @@ jobs:
 
   flutter-open-platform-host:
     name: flutter-open-platform-host
+    needs: verify-source
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.run_draw_list_benchmark && !inputs.run_visual_regression
     runs-on: ubuntu-24.04
     environment: pocket-source-ci
@@ -632,42 +773,86 @@ jobs:
 
       - *checkout_source
 
-      - *verify_source_ancestry
+      - *verify_pinned_checkout
 
-      - name: Check SDK signed catalog tests availability
+      - name: Check SDK open-platform Dart suites availability
         id: catalog-tests-check
         working-directory: pocket-source
         run: |
+          updates_present=false
+          system_present=false
+          if [[ -f sdk/packages/pocket_updates/test/platform_catalog_test.dart && -f sdk/packages/pocket_updates/test/launch_permit_test.dart ]]; then
+            updates_present=true
+          fi
           if [[ -f sdk/packages/pocket_system/test/system_host_platform_catalog_test.dart && -f sdk/packages/pocket_system/test/system_host_platform_catalog_coverage_test.dart ]]; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
+            system_present=true
+          fi
+          printf 'updates_present=%s\nsystem_present=%s\n' "$updates_present" "$system_present" >> "$GITHUB_OUTPUT"
+          if [[ "$updates_present" == true || "$system_present" == true ]]; then
+            echo "any_present=true" >> "$GITHUB_OUTPUT"
           else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-            echo "SKIP: SDK signed catalog tests not present in pinned source"
+            echo "any_present=false" >> "$GITHUB_OUTPUT"
+            echo "SKIP: SDK open-platform Dart suites not present in pinned source"
+            printf -- '- **Open platform trust suite (pocket_updates)**: SKIP\n' >> "$GITHUB_STEP_SUMMARY"
             printf -- '- **Open platform host signed catalog suite**: SKIP\n' >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - if: steps.catalog-tests-check.outputs.present == 'true'
+      - if: steps.catalog-tests-check.outputs.any_present == 'true'
         uses: subosito/flutter-action@v2
         with:
           channel: stable
           flutter-version-file: pocket-source/.fvmrc
           cache: false
 
-      - name: Verify SDK signed catalog tests
-        if: steps.catalog-tests-check.outputs.present == 'true'
+      - name: Verify open-platform trust suite (pocket_updates)
+        if: steps.catalog-tests-check.outputs.updates_present == 'true'
+        working-directory: pocket-source/sdk/packages/pocket_updates
+        run: |
+          exec 3>&1
+          exec >/dev/null 2>&1
+          analyze_targets=()
+          for candidate in lib/src/pocket_platform_catalog.dart lib/src/pocket_launch_permit.dart test/platform_catalog_test.dart test/launch_permit_test.dart; do
+            if [[ -e "$candidate" ]]; then
+              analyze_targets+=("$candidate")
+            fi
+          done
+          if flutter pub get --enforce-lockfile &&
+             flutter analyze --no-fatal-infos "${analyze_targets[@]}" &&
+             flutter test --no-pub test/platform_catalog_test.dart test/launch_permit_test.dart; then
+            echo "PASS: pocket_updates open-platform trust suite" >&3
+            printf -- '- **Open platform trust suite (pocket_updates)**: PASS\n' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::FAIL: pocket_updates open-platform trust suite" >&3
+            printf -- '- **Open platform trust suite (pocket_updates)**: FAIL\n' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: Verify SDK signed catalog and host wiring tests (pocket_system)
+        if: steps.catalog-tests-check.outputs.system_present == 'true'
         working-directory: pocket-source/sdk/packages/pocket_system
         run: |
           exec 3>&1
           exec >/dev/null 2>&1
           tests=(test/system_host_platform_catalog_test.dart test/system_host_platform_catalog_coverage_test.dart)
+          if [[ -f test/platform_data_test.dart ]]; then
+            tests+=(test/platform_data_test.dart)
+          fi
           if [[ -f test/pocket_open_platform_host_test.dart ]]; then
             tests+=(test/pocket_open_platform_host_test.dart)
           fi
-          if flutter pub get --enforce-lockfile && flutter test --no-pub "${tests[@]}"; then
-            echo "PASS: ${tests[*]}" >&3
+          analyze_targets=()
+          for candidate in lib/src/pocket_system_host.dart lib/src/pocket_system_host lib/src/pocket_platform_data.dart lib/src/pocket_platform_data "${tests[@]}"; do
+            if [[ -e "$candidate" ]]; then
+              analyze_targets+=("$candidate")
+            fi
+          done
+          if flutter pub get --enforce-lockfile &&
+             flutter analyze --no-fatal-infos --no-fatal-warnings "${analyze_targets[@]}" &&
+             flutter test --no-pub "${tests[@]}"; then
+            echo "PASS: Open platform host signed catalog suite" >&3
             printf -- '- **Open platform host signed catalog suite**: PASS\n' >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "::error::FAIL: ${tests[*]}" >&3
+            echo "::error::FAIL: Open platform host signed catalog suite" >&3
             printf -- '- **Open platform host signed catalog suite**: FAIL\n' >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
@@ -679,15 +864,15 @@ jobs:
   flutter-sdk-and-demo:
     name: flutter-sdk-and-demo
     runs-on: ubuntu-24.04
-    needs: js-sdk-and-guest
-    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.run_draw_list_benchmark && !inputs.run_visual_regression && !cancelled() && needs.js-sdk-and-guest.result != 'cancelled' }}
+    needs: [verify-source, js-sdk-and-guest]
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.run_draw_list_benchmark && !inputs.run_visual_regression && needs.verify-source.result == 'success' && !cancelled() && needs.js-sdk-and-guest.result != 'cancelled' }}
     environment: pocket-source-ci
     steps:
       - *validate_source_inputs
 
       - *checkout_source
 
-      - *verify_source_ancestry
+      - *verify_pinned_checkout
 
       - uses: subosito/flutter-action@v2
         with:
@@ -745,17 +930,17 @@ jobs:
         working-directory: pocket-source/sdk/packages/pocket_system
         run: |
           if [[ ! -f test/pocket_back_edge_regression_test.dart ]]; then
-            echo "SKIP: test/pocket_back_edge_regression_test.dart not present in pinned source"
+            echo "SKIP: pocket_system back-edge regression suite not present in pinned source"
             printf -- '- **pocket_system back-edge regression suite**: SKIP\n' >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           exec 3>&1
           exec >/dev/null 2>&1
           if flutter pub get --enforce-lockfile && flutter test --no-pub test/pocket_back_edge_regression_test.dart; then
-            echo "PASS: test/pocket_back_edge_regression_test.dart" >&3
+            echo "PASS: pocket_system back-edge regression suite" >&3
             printf -- '- **pocket_system back-edge regression suite**: PASS\n' >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "::error::FAIL: test/pocket_back_edge_regression_test.dart" >&3
+            echo "::error::FAIL: pocket_system back-edge regression suite" >&3
             printf -- '- **pocket_system back-edge regression suite**: FAIL\n' >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
@@ -781,12 +966,37 @@ jobs:
           phase="test"
           flutter test
 
+      - name: Analyze and test supported-target host packages
+        working-directory: pocket-source
+        run: |
+          exec 3>&1
+          pkg="init"
+          trap 'echo "::error::Analyze and test supported-target host packages failed (package=${pkg:-unknown})" >&3' ERR
+          exec >/dev/null 2>&1
+          for candidate in pocket_bridge pocket_hardware_core pocket_bluetooth; do
+            if [[ -d "sdk/packages/$candidate/lib" ]]; then
+              pkg="$candidate"
+              (cd "sdk/packages/$candidate" && flutter pub get && flutter analyze --no-fatal-infos lib)
+            fi
+          done
+          for candidate in pocket_hardware pocket_platform; do
+            if [[ -d "sdk/packages/$candidate/lib" ]]; then
+              pkg="$candidate"
+              if [[ -d "sdk/packages/$candidate/test" ]]; then
+                (cd "sdk/packages/$candidate" && flutter pub get && flutter analyze --no-fatal-infos lib test && flutter test)
+              else
+                (cd "sdk/packages/$candidate" && flutter pub get && flutter analyze --no-fatal-infos lib)
+              fi
+            fi
+          done
+
       - *write_safe_summary
 
       - *cleanup_source
 
   rust-and-js-vector-bench:
     name: Rust & JS Vector Benchmark
+    needs: verify-source
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.run_draw_list_benchmark && !inputs.run_visual_regression && inputs.run_vector_benchmarks
     runs-on: ubuntu-24.04
     environment: pocket-source-ci
@@ -795,7 +1005,7 @@ jobs:
 
       - *checkout_source
 
-      - *verify_source_ancestry
+      - *verify_pinned_checkout
 
       - name: Setup Node.js
         uses: actions/setup-node@v7
@@ -887,6 +1097,7 @@ jobs:
 
   flutter-vector-bench:
     name: Flutter Vector Rasterizer Benchmark
+    needs: verify-source
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.run_draw_list_benchmark && !inputs.run_visual_regression && inputs.run_vector_benchmarks
     runs-on: ubuntu-24.04
     environment: pocket-source-ci
@@ -895,7 +1106,7 @@ jobs:
 
       - *checkout_source
 
-      - *verify_source_ancestry
+      - *verify_pinned_checkout
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
@@ -936,6 +1147,7 @@ jobs:
 
   visual-regression:
     name: visual-regression
+    needs: verify-source
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (!inputs.run_draw_list_benchmark || inputs.run_visual_regression)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -951,7 +1163,7 @@ jobs:
 
       - *checkout_source
 
-      - *verify_source_ancestry
+      - *verify_pinned_checkout
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -1034,7 +1246,7 @@ jobs:
       - name: Compare baseline and candidate Showcase page screenshots
         working-directory: ${{ github.workspace }}
         env:
-          SOURCE_SHA: ${{ inputs.source_sha }}
+          SOURCE_SHA: ${{ needs.verify-source.outputs.source_sha }}
           VISUAL_BASELINE_SHA: ${{ inputs.visual_baseline_sha }}
           RUN_VISUAL_REGRESSION: ${{ inputs.run_visual_regression }}
         run: |
@@ -1059,12 +1271,12 @@ jobs:
           cleanup_visual() {
             rm -f "$cand_log" "$base_log" "$diff_log" "$native_diff_log" "$native_cap_log" "$build_log"
             git -C "$candidate_tree" worktree remove --force "$baseline_tree" >/dev/null 2>&1 || true
-            rm -rf "$baseline_tree" "$candidate_out" "$baseline_out" "$candidate_native_out" "$baseline_native_out"
+            rm -rf "$baseline_tree" "$candidate_out" "$baseline_out" "$candidate_native_out" "$baseline_native_out" "$report_dir"
           }
           trap cleanup_visual EXIT
           if [[ ! -f "$candidate_tree/$capture_rel" ]]; then
             if [[ "$RUN_VISUAL_REGRESSION" == true || -n "$VISUAL_BASELINE_SHA" ]]; then
-              echo "::error::Candidate revision is missing $capture_rel required for page screenshot visual regression" >&3
+              echo "::error::Candidate revision is missing the page visual capture harness required for visual regression" >&3
               exit 1
             fi
             echo "Page screenshot capture harness absent in candidate revision; preserving mini FFI visual check only" >&3
@@ -1315,10 +1527,10 @@ jobs:
                 --out="$baseline_native_out" \
                 --probe="$baseline_tree/sdk/native/target/debug/pocket_probe" \
                 --sdk-root="$candidate_tree/sdk" >"$native_cap_log" 2>&1; then
-                cat "$native_cap_log" >&3
+                echo "::error::Native headless visual acceptance capture failed (baseline)" >&3
                 return 1
               fi
-              cat "$native_cap_log" >&3
+              echo "Captured native headless visual acceptance pages (baseline)" >&3
               if ! NODE_PATH="$candidate_tree/sdk/node_modules" \
                 bun "$candidate_tree/sdk/pocket.ts" verify-visual capture \
                 --preset=showcase \
@@ -1327,23 +1539,23 @@ jobs:
                 --out="$candidate_native_out" \
                 --probe="$candidate_tree/sdk/native/target/debug/pocket_probe" \
                 --sdk-root="$candidate_tree/sdk" >"$native_cap_log" 2>&1; then
-                cat "$native_cap_log" >&3
+                echo "::error::Native headless visual acceptance capture failed (candidate)" >&3
                 return 1
               fi
-              cat "$native_cap_log" >&3
+              echo "Captured native headless visual acceptance pages (candidate)" >&3
               stage="compare native headless visual acceptance pages"
               NODE_PATH="$candidate_tree/sdk/node_modules" \
                 bun "$candidate_tree/sdk/pocket.ts" verify-visual compare \
                 "$baseline_native_out" "$candidate_native_out" \
                 --out="$report_dir/native" \
                 --required=home,gallery,settings,home-dark >"$native_diff_log" 2>&1 || native_diff_status=$?
-              cat "$native_diff_log" >&3
+              native_safe_summary="$(grep -E '^(Pocket (visual acceptance|page pixel comparison):|- `[a-z0-9_-]+`)' "$native_diff_log" || printf 'Pocket visual acceptance: %s\n' "$([[ "$native_diff_status" == 0 ]] && echo PASS || echo FAIL)")"
+              printf '%s\n' "$native_safe_summary" >&3
               {
                 printf '### Native headless visual acceptance (`pocket_probe`)\n\n'
                 printf -- '- **Baseline SHA**: `%s`\n' "$baseline_sha"
                 printf -- '- **Candidate SHA**: `%s`\n\n' "$candidate_sha"
-                cat "$native_diff_log"
-                printf '\n'
+                printf '%s\n\n' "$native_safe_summary"
               } >> "$GITHUB_STEP_SUMMARY"
             fi
           fi
@@ -1361,24 +1573,15 @@ jobs:
           else
             /usr/bin/python3 "$GITHUB_WORKSPACE/.github/scripts/compare-pocket-page-pixels.py" "$baseline_out" "$candidate_out" >"$diff_log" 2>&1 || diff_status=$?
           fi
-          cat "$diff_log" >&3
+          flutter_safe_summary="$(grep -E '^(Pocket (visual acceptance|page pixel comparison):|- `[a-z0-9_-]+`)' "$diff_log" || printf 'Pocket page pixel comparison: %s\n' "$([[ "$diff_status" == 0 ]] && echo PASS || echo FAIL)")"
+          printf '%s\n' "$flutter_safe_summary" >&3
           {
             printf '### Showcase page visual regression (Flutter)\n\n'
             printf -- '- **Baseline SHA**: `%s`\n' "$baseline_sha"
             printf -- '- **Candidate SHA**: `%s`\n\n' "$candidate_sha"
-            cat "$diff_log"
-            printf '\n'
+            printf '%s\n\n' "$flutter_safe_summary"
           } >> "$GITHUB_STEP_SUMMARY"
           [[ "$native_diff_status" == 0 && "$diff_status" == 0 ]]
-
-      - name: Upload visual regression diff report on failure
-        if: failure()
-        uses: actions/upload-artifact@v7
-        with:
-          name: pocket-visual-report
-          path: pocket-visual-report
-          if-no-files-found: ignore
-          retention-days: 3
 
       - *write_safe_summary
 
@@ -1386,6 +1589,7 @@ jobs:
 
   retained-draw-list-acceptance:
     name: retained-draw-list-acceptance
+    needs: verify-source
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.run_draw_list_benchmark
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -1395,7 +1599,7 @@ jobs:
 
       - *checkout_source
 
-      - *verify_source_ancestry
+      - *verify_pinned_checkout
 
       - name: Verify repository architecture contracts
         working-directory: pocket-source
@@ -1438,14 +1642,14 @@ jobs:
         if: success() || steps.native-regressions.conclusion == 'failure'
         working-directory: pocket-source
         env:
-          SOURCE_SHA: ${{ inputs.source_sha }}
+          SOURCE_SHA: ${{ needs.verify-source.outputs.source_sha }}
         run: |
           exec 3>&1
           trap 'echo "::error::Verify DrawList reuse with the release runtime failed" >&3' ERR
           log="$(mktemp)"
           trap 'rm -f "$log"' EXIT
           exec >/dev/null 2>&1
-          [[ "$SOURCE_SHA" =~ ^[0-9a-fA-F]{40}$ ]]
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           cargo test --locked --release --manifest-path sdk/native/Cargo.toml --lib retained_draw_list -- --nocapture >"$log" 2>&1
           summary_line="$(grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed; [0-9]+ ignored; [0-9]+ measured; [0-9]+ filtered out; finished in [0-9]+\.[0-9]+s$' "$log" | tail -n 1)"
           [[ "$summary_line" =~ ^test\ result:\ ok\.\ ([1-9][0-9]*)\ passed\;\ 0\ failed\;\ ([0-9]+)\ ignored\;\ ([0-9]+)\ measured\;\ ([0-9]+)\ filtered\ out\;\ finished\ in\ ([0-9]+\.[0-9]+s)$ ]]
@@ -1470,3 +1674,175 @@ jobs:
       - *write_safe_summary
 
       - *cleanup_source
+
+  report-source-status:
+    name: report-source-status
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
+    needs:
+      - verify-source
+      - architecture-and-rust
+      - studio-upgrade-windows
+      - js-sdk-and-guest
+      - flutter-host-fonts-minimum-sdk
+      - flutter-open-platform-host
+      - flutter-sdk-and-demo
+      - visual-regression
+      - rust-and-js-vector-bench
+      - flutter-vector-bench
+      - retained-draw-list-acceptance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: pocket-source-ci
+    steps:
+      - name: Record aggregated lane outcomes and publish source commit status
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ secrets.POCKET_SOURCE_STATUS_TOKEN }}
+          SOURCE_REPO: PocketFlutter/Pocket
+          VERIFY_RESULT: ${{ needs.verify-source.result }}
+          SOURCE_SHA: ${{ needs.verify-source.outputs.source_sha }}
+          SOURCE_REF_LABEL: ${{ needs.verify-source.outputs.source_ref_label }}
+          SOURCE_MODE: ${{ needs.verify-source.outputs.source_mode }}
+          STATUS_CONTEXT: ${{ needs.verify-source.outputs.status_context }}
+          RUN_VECTOR_BENCHMARKS: ${{ inputs.run_vector_benchmarks }}
+          REQUIRE_STATUS_REPORT: ${{ inputs.require_status_report }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RES_ARCH_RUST: ${{ needs.architecture-and-rust.result }}
+          RES_WIN_UPGRADE: ${{ needs.studio-upgrade-windows.result }}
+          RES_JS_GUEST: ${{ needs.js-sdk-and-guest.result }}
+          RES_FLUTTER_MIN: ${{ needs.flutter-host-fonts-minimum-sdk.result }}
+          RES_FLUTTER_OPEN: ${{ needs.flutter-open-platform-host.result }}
+          RES_FLUTTER_DEMO: ${{ needs.flutter-sdk-and-demo.result }}
+          RES_VISUAL: ${{ needs.visual-regression.result }}
+          RES_VEC_RUST_JS: ${{ needs.rust-and-js-vector-bench.result }}
+          RES_VEC_FLUTTER: ${{ needs.flutter-vector-bench.result }}
+          RES_DRAW_LIST: ${{ needs.retained-draw-list-acceptance.result }}
+        run: |
+          if [[ "$VERIFY_RESULT" != "success" || ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            {
+              printf '## Pocket Source CI Summary\n\n'
+              printf -- '- **Source verification gate**: `%s`\n' "${VERIFY_RESULT:-failure}"
+              printf -- '- **Commit status**: skipped (source commit failed canonical ref verification)\n'
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Source verification gate failed; skipping commit status publication"
+            exit 1
+          fi
+
+          required_lanes=()
+          case "$SOURCE_MODE" in
+            draw-list-benchmark)
+              required_lanes=(
+                "retained-draw-list-acceptance:$RES_DRAW_LIST"
+              )
+              ;;
+            visual-regression)
+              required_lanes=(
+                "visual-regression:$RES_VISUAL"
+              )
+              ;;
+            *)
+              required_lanes=(
+                "architecture-and-rust:$RES_ARCH_RUST"
+                "studio-upgrade-windows:$RES_WIN_UPGRADE"
+                "js-sdk-and-guest:$RES_JS_GUEST"
+                "flutter-host-fonts-minimum-sdk:$RES_FLUTTER_MIN"
+                "flutter-open-platform-host:$RES_FLUTTER_OPEN"
+                "flutter-sdk-and-demo:$RES_FLUTTER_DEMO"
+                "visual-regression:$RES_VISUAL"
+              )
+              ;;
+          esac
+
+          passed_count=0
+          required_count="${#required_lanes[@]}"
+          overall_ok=true
+          for entry in "${required_lanes[@]}"; do
+            res="${entry#*:}"
+            if [[ "$res" == "success" ]]; then
+              passed_count=$((passed_count + 1))
+            else
+              overall_ok=false
+            fi
+          done
+
+          if [[ "$overall_ok" == true ]]; then
+            final_state="success"
+          else
+            final_state="failure"
+          fi
+          description="Pocket Source CI (${SOURCE_MODE}): ${final_state} (${passed_count}/${required_count} lanes passed)"
+
+          vector_enabled=false
+          vector_ok=true
+          vector_state="success"
+          if [[ "$SOURCE_MODE" == "ci" && "$RUN_VECTOR_BENCHMARKS" == true ]]; then
+            vector_enabled=true
+            if [[ "$RES_VEC_RUST_JS" != "success" || "$RES_VEC_FLUTTER" != "success" ]]; then
+              vector_ok=false
+              vector_state="failure"
+            fi
+          fi
+
+          status_delivery="skipped (POCKET_SOURCE_STATUS_TOKEN not configured)"
+          status_error=false
+          if [[ -n "$GH_TOKEN" ]]; then
+            if (
+              exec >/dev/null 2>&1
+              gh api --method POST "repos/${SOURCE_REPO}/statuses/${SOURCE_SHA}" \
+                -f state="$final_state" \
+                -f target_url="$RUN_URL" \
+                -f description="$description" \
+                -f context="$STATUS_CONTEXT"
+              if [[ "$vector_enabled" == true ]]; then
+                gh api --method POST "repos/${SOURCE_REPO}/statuses/${SOURCE_SHA}" \
+                  -f state="$vector_state" \
+                  -f target_url="$RUN_URL" \
+                  -f description="Pocket vector & SVG benchmarks: ${vector_state}" \
+                  -f context="pocket-releases/vector-benchmarks"
+              fi
+            ); then
+              status_delivery="published (${STATUS_CONTEXT}=${final_state})"
+            else
+              status_delivery="failed"
+              status_error=true
+              echo "::error::Failed to publish commit status to PocketFlutter/Pocket"
+            fi
+          elif [[ "$REQUIRE_STATUS_REPORT" == true ]]; then
+            status_delivery="failed (missing POCKET_SOURCE_STATUS_TOKEN)"
+            status_error=true
+            echo "::error::Missing POCKET_SOURCE_STATUS_TOKEN required when require_status_report=true"
+          fi
+
+          all_rows=(
+            "verify-source:$VERIFY_RESULT"
+            "architecture-and-rust:$RES_ARCH_RUST"
+            "studio-upgrade-windows:$RES_WIN_UPGRADE"
+            "js-sdk-and-guest:$RES_JS_GUEST"
+            "flutter-host-fonts-minimum-sdk:$RES_FLUTTER_MIN"
+            "flutter-open-platform-host:$RES_FLUTTER_OPEN"
+            "flutter-sdk-and-demo:$RES_FLUTTER_DEMO"
+            "visual-regression:$RES_VISUAL"
+            "rust-and-js-vector-bench:$RES_VEC_RUST_JS"
+            "flutter-vector-bench:$RES_VEC_FLUTTER"
+            "retained-draw-list-acceptance:$RES_DRAW_LIST"
+          )
+
+          {
+            printf '## Pocket Source CI Summary\n\n'
+            printf -- '- **Source repository**: `%s`\n' "$SOURCE_REPO"
+            printf -- '- **Pinned commit SHA**: `%s`\n' "$SOURCE_SHA"
+            printf -- '- **Verified ref**: `%s`\n' "$SOURCE_REF_LABEL"
+            printf -- '- **Mode**: `%s`\n' "$SOURCE_MODE"
+            printf -- '- **Run link**: [Run %s](%s)\n' "${GITHUB_RUN_ID:-local}" "$RUN_URL"
+            printf -- '- **Source commit status**: `%s`\n\n' "$status_delivery"
+            printf '| Lane | Result |\n| --- | --- |\n'
+            for row in "${all_rows[@]}"; do
+              lane="${row%%:*}"
+              res="${row#*:}"
+              printf '| `%s` | `%s` |\n' "$lane" "${res:-skipped}"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "$overall_ok" != true || "$vector_ok" != true || "$status_error" == true ]]; then
+            exit 1
+          fi

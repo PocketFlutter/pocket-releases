@@ -66,6 +66,7 @@ jobs:
           path: pocket-source
           ssh-key: ${{ secrets.POCKET_SOURCE_SSH_KEY }}
           persist-credentials: false
+          show-progress: false
           fetch-depth: 0
 
       - name: Verify ancestry on PocketFlutter/Pocket main
@@ -73,9 +74,10 @@ jobs:
         env:
           SOURCE_SHA: ${{ steps.inputs.outputs.sha }}
         run: |
-          if [[ "$(git rev-parse --verify HEAD 2>/dev/null)" != "$SOURCE_SHA" ]] ||
+          if git symbolic-ref -q HEAD >/dev/null ||
+             [[ "$(git rev-parse --verify HEAD 2>/dev/null)" != "$SOURCE_SHA" ]] ||
              ! git merge-base --is-ancestor "$SOURCE_SHA" refs/remotes/origin/main >/dev/null 2>&1; then
-            echo "::error::Source SHA must match checkout HEAD and belong to PocketFlutter/Pocket main"
+            echo "::error::Source SHA must match detached checkout HEAD and belong to PocketFlutter/Pocket main"
             exit 1
           fi
 
@@ -94,6 +96,9 @@ jobs:
         if: inputs.target == 'all'
         working-directory: pocket-source
         run: |
+          exec 3>&1
+          trap 'echo "::error::Run host package regression tests failed" >&3' ERR
+          exec >/dev/null 2>&1
           bun test sdk/scripts/tests/release_sdk_packages.test.ts \
             sdk/packages/pocket_diagnostics/test sdk/packages/pocket_cos/test \
             sdk/packages/pocket_cloudflare/test \
@@ -107,12 +112,18 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           POCKET_GITHUB_PACKAGES_REPO_URL: ${{ inputs.repository_url }}
           MODE: ${{ inputs.mode }}
+          SOURCE_SHA: ${{ steps.inputs.outputs.sha }}
         run: |
+          exec 3>&1
+          trap 'echo "::error::Run release_sdk_packages ($MODE) failed" >&3' ERR
+          exec >/dev/null 2>&1
           if [[ "$MODE" == "publish" ]]; then
             node sdk/scripts/release_sdk_packages.mjs --publish
           else
             node sdk/scripts/release_sdk_packages.mjs
           fi
+          printf 'SDK packages (%s) verified for %s\n' "$MODE" "$SOURCE_SHA" >&3
+          printf -- '- **SDK packages (`all`, `%s`)**: passed on `%s`\n' "$MODE" "$SOURCE_SHA" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Release Open SDK package only
         if: inputs.target == 'open-sdk'
@@ -121,6 +132,9 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MODE: ${{ inputs.mode }}
         run: |
+          exec 3>&1
+          trap 'echo "::error::Release Open SDK package only failed" >&3' ERR
+          exec >/dev/null 2>&1
           scratch="$(mktemp -d)"
           trap 'rm -rf "$scratch"' EXIT
           registry=https://npm.pkg.github.com
@@ -132,7 +146,7 @@ jobs:
           ui_version="${ui##*@}"
           workspace_ui="$(jq -er '.dependencies["@pocket/ui"]' sdk/packages/pocket_open_sdk/package.json)"
           if [[ "$ui_version" != "$workspace_ui" ]]; then
-            echo "::error::Staged UI alias $ui differs from the pinned Open SDK workspace dependency $workspace_ui"
+            echo "::error::Staged UI alias $ui differs from the pinned Open SDK workspace dependency $workspace_ui" >&3
             exit 1
           fi
           npm view "${ui#npm:}" version --registry "$registry" --prefer-online --json |
@@ -148,13 +162,13 @@ jobs:
             gzip -dc "$archive" > local.tar
             gzip -dc "remote/$remote_archive" > remote.tar
             if ! cmp -s local.tar remote.tar; then
-              echo "::error::$package is already published with different contents"
+              echo "::error::$package is already published with different contents" >&3
               exit 1
             fi
             status=published
           elif ! jq -e '.error.code == "E404" or .error.code == "ETARGET"' remote.json > /dev/null 2>&1 &&
                ! rg -q '^npm (error|ERR!) code (E404|ETARGET)$' remote.err; then
-            cat remote.err >&2
+            echo "::error::Failed to query existing $package tarball from GitHub Packages" >&3
             exit 1
           fi
 
@@ -201,6 +215,7 @@ jobs:
             fi
             verify_consumer registry-consumer "npm:$package"
           fi
+          printf 'Open SDK package %s is %s (UI %s)\n' "$package" "$status" "$ui" >&3
           printf 'Open SDK package `%s` is **%s**. Verified UI dependency `%s`.\n' "$package" "$status" "$ui" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Remove private source checkout
