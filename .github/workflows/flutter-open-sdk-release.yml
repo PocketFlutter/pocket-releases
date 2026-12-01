@@ -474,7 +474,7 @@ jobs:
               MaterialApp(
                 home: Scaffold(
                   body: Text(
-                    '${config.appId}:$PocketNativeArchive:$PocketHardwarePlugin:$PocketPlatformPlugin',
+                    '${config.appId}:$PocketNativeArchive:$HardwarePlugin:$PocketPlatformPlugin',
                   ),
                 ),
               ),
