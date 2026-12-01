@@ -353,7 +353,7 @@ jobs:
         env:
           PLATFORM_CI_SCRIPTS_DIR: ${{ github.workspace }}/.github/scripts/platform
           PLATFORM_SDK_CONTRACTS_DIR: ${{ github.workspace }}/.github/contracts/platform
-          POCKET_PLATFORM_TEST_DATABASE_URL: postgres://pocket_platform_ci:pocket_platform_ci_disposable@127.0.0.1:5432/pocket_platform_test?sslmode=disable
+          POCKET_PLATFORM_TEST_DATABASE_URL: postgres://pocket_platform_ci:pocket_platform_ci_disposable@127.0.0.1:5432/pocket_platform_test?sslmode=disable&options=-c%20log_min_messages%3Dpanic%20-c%20log_min_error_statement%3Dpanic
         run: bash "$PLATFORM_CI_SCRIPTS_DIR/run-go-gates.sh"
 
       - name: Remove private source and temporary caches

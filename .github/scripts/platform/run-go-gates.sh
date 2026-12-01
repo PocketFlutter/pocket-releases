@@ -128,6 +128,8 @@ SCHEMA_META="$(node -e 'const d=JSON.parse(require("node:fs").readFileSync(proce
 record_gate "contracts-check" "PASS" "none" "Verified against \`Pocket/sdk/contracts/platform\` (${SCHEMA_META})"
 printf 'PASS: contracts-check (%s)\n' "$SCHEMA_META" >&3
 
+OVERALL_STATUS=0
+
 # 4. Go race + live PostgreSQL control-plane & RBAC fail-closed test suite
 # GOFLAGS="-p=1 -count=1" disables test caching and serializes cross-package
 # execution against the shared disposable PostgreSQL schema while keeping -race active.
@@ -136,9 +138,19 @@ if ! run_private go-test-race 10m env \
   POCKET_PLATFORM_TEST_DATABASE_URL="$DB_URL" \
   POCKET_PLATFORM_REQUIRE_POSTGRES_TESTS=1 \
   go test -mod=readonly -race -v ./...; then
-  fail_gate "go-test-race-postgres" "go_race_or_postgres_test_failed" "Go -race or PostgreSQL integration suite failed (raw output withheld)"
-fi
-if ! TEST_COUNTS="$(
+  TEST_SUMMARY="$(
+    node - "$WORK_TMP/go-test-race.log" <<'NODE'
+const { readFileSync } = require("node:fs");
+const log = readFileSync(process.argv[2], "utf8");
+const passCount = (log.match(/^--- PASS: /gm) || []).length;
+const failCount = (log.match(/^--- FAIL: /gm) || []).length;
+process.stdout.write(`Go -race/PostgreSQL suite failed (${passCount} passed, ${failCount} failed; raw output withheld)`);
+NODE
+  )"
+  record_gate "go-test-race-postgres" "FAIL" "go_race_or_postgres_test_failed" "$TEST_SUMMARY"
+  printf '::error::Platform Go CI gate failed (gate=go-test-race-postgres, category=go_race_or_postgres_test_failed)\n' >&3
+  OVERALL_STATUS=1
+elif ! TEST_COUNTS="$(
   node - "$WORK_TMP/go-test-race.log" <<'NODE'
 const { readFileSync } = require("node:fs");
 const log = readFileSync(process.argv[2], "utf8");
@@ -152,22 +164,34 @@ if (failMatches.length > 0 || !hasPgHttp || !hasPgMig) {
 process.stdout.write(`${passMatches.length} tests passed (live PostgreSQL suites verified)`);
 NODE
 )"; then
-  fail_gate "go-test-race-postgres" "go_race_or_postgres_test_failed" "Required live PostgreSQL integration tests did not execute cleanly"
+  record_gate "go-test-race-postgres" "FAIL" "go_race_or_postgres_test_failed" "Required live PostgreSQL integration tests did not execute cleanly"
+  printf '::error::Platform Go CI gate failed (gate=go-test-race-postgres, category=go_race_or_postgres_test_failed)\n' >&3
+  OVERALL_STATUS=1
+else
+  record_gate "go-test-race-postgres" "PASS" "none" "${TEST_COUNTS}"
+  printf 'PASS: go-test-race-postgres (%s)\n' "$TEST_COUNTS" >&3
 fi
-record_gate "go-test-race-postgres" "PASS" "none" "${TEST_COUNTS}"
-printf 'PASS: go-test-race-postgres (%s)\n' "$TEST_COUNTS" >&3
 
 # 5. Production binary build & compiled CLI self-verification
 mkdir -p dist
 if ! run_private go-build 3m go build -mod=readonly -trimpath -o dist/pocket-platform ./cmd/pocket-platform ||
    [[ ! -x dist/pocket-platform ]]; then
-  fail_gate "go-build" "go_binary_build_failed" "Failed building dist/pocket-platform binary"
+  record_gate "go-build" "FAIL" "go_binary_build_failed" "Failed building dist/pocket-platform binary"
+  printf '::error::Platform Go CI gate failed (gate=go-build, category=go_binary_build_failed)\n' >&3
+  OVERALL_STATUS=1
+elif ! run_private go-bin-contracts 1m ./dist/pocket-platform contracts-check --contracts-dir ./contracts/platform; then
+  record_gate "go-build" "FAIL" "go_binary_build_failed" "Compiled dist/pocket-platform failed post-build contracts-check"
+  printf '::error::Platform Go CI gate failed (gate=go-build, category=go_binary_build_failed)\n' >&3
+  OVERALL_STATUS=1
+else
+  BIN_SHA256="$(sha256sum dist/pocket-platform | awk '{print $1}')"
+  record_gate "go-build" "PASS" "none" "\`dist/pocket-platform\` built and verified (\`sha256:${BIN_SHA256:0:12}…\`)"
+  printf 'PASS: go-build (sha256:%s...)\n' "${BIN_SHA256:0:12}" >&3
 fi
-if ! run_private go-bin-contracts 1m ./dist/pocket-platform contracts-check --contracts-dir ./contracts/platform; then
-  fail_gate "go-build-verify" "go_binary_build_failed" "Compiled dist/pocket-platform failed post-build contracts-check"
-fi
-BIN_SHA256="$(sha256sum dist/pocket-platform | awk '{print $1}')"
 
-record_gate "go-build" "PASS" "none" "\`dist/pocket-platform\` built and verified (\`sha256:${BIN_SHA256:0:12}…\`)"
+if [[ "$OVERALL_STATUS" -ne 0 ]]; then
+  flush_summary "FAILED"
+  exit "$OVERALL_STATUS"
+fi
+
 flush_summary "PASSED"
-printf 'PASS: go-build (sha256:%s...)\n' "${BIN_SHA256:0:12}" >&3
