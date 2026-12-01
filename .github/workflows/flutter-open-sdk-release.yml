@@ -88,8 +88,9 @@ jobs:
           PUBLISH_RELEASE: ${{ inputs.publish_release }}
         run: |
           exec 3>&1
-          trap 'echo "::error::Flutter Open-SDK source validation failed" >&3' ERR
-          exec >/dev/null 2>&1
+          log_file="$RUNNER_TEMP/validate-source.log"
+          trap 'rc=$?; if [[ $rc -ne 0 && -f "$log_file" ]]; then sed -E "s|$GITHUB_WORKSPACE|<workspace>|g; s|/Volumes/ORICO|<redacted>|g" "$log_file" | tail -n 30 >&3 || true; fi; rm -f "$log_file"; echo "::error::Flutter Open-SDK source validation failed" >&3' ERR
+          exec >"$log_file" 2>&1
           version="$(node --input-type=module -e '
             import { readFileSync } from "node:fs";
             import { SDK_VERSION } from "./sdk/scripts/prebuilt_tools.mjs";
@@ -107,6 +108,7 @@ jobs:
           fi
           printf 'version=%s\ntag=%s\n' "$version" "$tag" >> "$GITHUB_OUTPUT"
           bun test --timeout 60000 sdk/scripts/tests/export_flutter_sdk.test.ts
+          rm -f "$log_file"
           printf 'Validated Flutter Open-SDK source for %s\n' "$version" >&3
 
       - name: Remove private source checkout
