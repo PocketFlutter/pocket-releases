@@ -16,6 +16,10 @@ on:
         description: Run only native regressions and the DrawList release ablation
         default: false
         type: boolean
+      run_layout_benchmark:
+        description: Run only release layout workloads and mmap ablation benchmark
+        default: false
+        type: boolean
       run_visual_regression:
         description: Run only the Showcase page screenshot comparison
         default: false
@@ -42,7 +46,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: pocket-source-ci-${{ github.ref }}${{ inputs.run_visual_regression && '-visual' || '' }}${{ inputs.run_draw_list_benchmark && '-draw-list' || '' }}${{ inputs.isolate_source_queue && format('-{0}', inputs.source_sha) || '' }}
+  group: pocket-source-ci-${{ github.ref }}${{ inputs.run_visual_regression && '-visual' || '' }}${{ inputs.run_draw_list_benchmark && '-draw-list' || '' }}${{ inputs.run_layout_benchmark && '-layout-bench' || '' }}${{ inputs.isolate_source_queue && format('-{0}', inputs.source_sha) || '' }}
   cancel-in-progress: false
 
 defaults:
@@ -73,10 +77,15 @@ jobs:
           STATUS_TOKEN_AVAILABLE: ${{ secrets.POCKET_SOURCE_STATUS_TOKEN != '' }}
           REQUIRE_STATUS_REPORT: ${{ inputs.require_status_report }}
           RUN_DRAW_LIST_BENCHMARK: ${{ inputs.run_draw_list_benchmark }}
+          RUN_LAYOUT_BENCHMARK: ${{ inputs.run_layout_benchmark }}
           RUN_VISUAL_REGRESSION: ${{ inputs.run_visual_regression }}
         run: |
-          if [[ "$RUN_DRAW_LIST_BENCHMARK" == true && "$RUN_VISUAL_REGRESSION" == true ]]; then
-            echo "::error::run_draw_list_benchmark and run_visual_regression are mutually exclusive"
+          mode_flags=0
+          [[ "$RUN_DRAW_LIST_BENCHMARK" == true ]] && mode_flags=$((mode_flags + 1))
+          [[ "$RUN_LAYOUT_BENCHMARK" == true ]] && mode_flags=$((mode_flags + 1))
+          [[ "$RUN_VISUAL_REGRESSION" == true ]] && mode_flags=$((mode_flags + 1))
+          if ((mode_flags > 1)); then
+            echo "::error::run_draw_list_benchmark, run_layout_benchmark, and run_visual_regression are mutually exclusive"
             exit 1
           fi
           [[ "$SOURCE_KEY_AVAILABLE" == true ]] || { echo "::error::Missing POCKET_SOURCE_SSH_KEY"; exit 1; }
@@ -122,6 +131,7 @@ jobs:
           SOURCE_BRANCH: ${{ inputs.source_branch }}
           VISUAL_BASELINE_SHA: ${{ inputs.visual_baseline_sha }}
           RUN_DRAW_LIST_BENCHMARK: ${{ inputs.run_draw_list_benchmark }}
+          RUN_LAYOUT_BENCHMARK: ${{ inputs.run_layout_benchmark }}
           RUN_VISUAL_REGRESSION: ${{ inputs.run_visual_regression }}
         run: |
           expected="${SOURCE_SHA,,}"
@@ -154,6 +164,9 @@ jobs:
           if [[ "$RUN_DRAW_LIST_BENCHMARK" == true ]]; then
             source_mode="draw-list-benchmark"
             status_context="pocket-releases/draw-list-benchmark"
+          elif [[ "$RUN_LAYOUT_BENCHMARK" == true ]]; then
+            source_mode="layout-benchmark"
+            status_context="pocket-releases/layout-benchmark"
           elif [[ "$RUN_VISUAL_REGRESSION" == true ]]; then
             source_mode="visual-regression"
             status_context="pocket-releases/visual-regression"
@@ -215,7 +228,7 @@ jobs:
   architecture-and-rust:
     name: architecture-and-rust
     needs: verify-source
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.run_draw_list_benchmark && !inputs.run_visual_regression
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.run_draw_list_benchmark && !inputs.run_layout_benchmark && !inputs.run_visual_regression
     runs-on: ubuntu-24.04
     environment: pocket-source-ci
     steps:
@@ -426,7 +439,7 @@ jobs:
   studio-upgrade-windows:
     name: studio-upgrade-windows
     needs: verify-source
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.run_draw_list_benchmark && !inputs.run_visual_regression
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.run_draw_list_benchmark && !inputs.run_layout_benchmark && !inputs.run_visual_regression
     runs-on: windows-2022
     timeout-minutes: 10
     environment: pocket-source-ci
@@ -506,7 +519,7 @@ jobs:
   js-sdk-and-guest:
     name: js-sdk-and-guest
     needs: verify-source
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.run_draw_list_benchmark && !inputs.run_visual_regression
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.run_draw_list_benchmark && !inputs.run_layout_benchmark && !inputs.run_visual_regression
     runs-on: ubuntu-24.04
     environment: pocket-source-ci
     steps:
@@ -778,7 +791,7 @@ jobs:
   flutter-host-fonts-minimum-sdk:
     name: flutter-host-fonts-dart-3.9.2
     needs: verify-source
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.run_draw_list_benchmark && !inputs.run_visual_regression
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.run_draw_list_benchmark && !inputs.run_layout_benchmark && !inputs.run_visual_regression
     runs-on: ubuntu-24.04
     environment: pocket-source-ci
     steps:
@@ -811,7 +824,7 @@ jobs:
   flutter-open-platform-host:
     name: flutter-open-platform-host
     needs: verify-source
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.run_draw_list_benchmark && !inputs.run_visual_regression
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.run_draw_list_benchmark && !inputs.run_layout_benchmark && !inputs.run_visual_regression
     runs-on: ubuntu-24.04
     environment: pocket-source-ci
     steps:
@@ -1041,7 +1054,7 @@ jobs:
     name: flutter-sdk-and-demo
     runs-on: ubuntu-24.04
     needs: [verify-source, js-sdk-and-guest]
-    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.run_draw_list_benchmark && !inputs.run_visual_regression && needs.verify-source.result == 'success' && !cancelled() && needs.js-sdk-and-guest.result != 'cancelled' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.run_draw_list_benchmark && !inputs.run_layout_benchmark && !inputs.run_visual_regression && needs.verify-source.result == 'success' && !cancelled() && needs.js-sdk-and-guest.result != 'cancelled' }}
     environment: pocket-source-ci
     steps:
       - *validate_source_inputs
@@ -1180,7 +1193,7 @@ jobs:
   rust-and-js-vector-bench:
     name: Rust & JS Vector Benchmark
     needs: verify-source
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.run_draw_list_benchmark && !inputs.run_visual_regression && inputs.run_vector_benchmarks
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.run_draw_list_benchmark && !inputs.run_layout_benchmark && !inputs.run_visual_regression && inputs.run_vector_benchmarks
     runs-on: ubuntu-24.04
     environment: pocket-source-ci
     steps:
@@ -1287,7 +1300,7 @@ jobs:
   flutter-vector-bench:
     name: Flutter Vector Rasterizer Benchmark
     needs: verify-source
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.run_draw_list_benchmark && !inputs.run_visual_regression && inputs.run_vector_benchmarks
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.run_draw_list_benchmark && !inputs.run_layout_benchmark && !inputs.run_visual_regression && inputs.run_vector_benchmarks
     runs-on: ubuntu-24.04
     environment: pocket-source-ci
     steps:
@@ -1339,7 +1352,7 @@ jobs:
   visual-regression:
     name: visual-regression
     needs: verify-source
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (!inputs.run_draw_list_benchmark || inputs.run_visual_regression)
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (!inputs.run_draw_list_benchmark || inputs.run_visual_regression) && !inputs.run_layout_benchmark
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: pocket-source-ci
@@ -1874,6 +1887,130 @@ jobs:
 
       - *cleanup_source
 
+  layout-and-mmap-benchmark:
+    name: layout-and-mmap-benchmark
+    needs: verify-source
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.run_layout_benchmark
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: pocket-source-ci
+    steps:
+      - *validate_source_inputs
+
+      - *checkout_source
+
+      - *verify_pinned_checkout
+
+      - name: Verify repository architecture contracts
+        working-directory: pocket-source
+        run: |
+          exec 3>&1
+          trap 'echo "::error::Verify repository architecture contracts failed" >&3' ERR
+          exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
+          python3 sdk/scripts/check_architecture.py
+          python3 sdk/scripts/check_api_docs.py
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.1
+          components: clippy
+
+      - name: Install patch and prepare the pinned PocketJS engine
+        working-directory: pocket-source/sdk
+        run: |
+          exec 3>&1
+          trap 'echo "::error::Install patch and prepare the pinned PocketJS engine failed" >&3' ERR
+          exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
+          sudo apt-get update
+          sudo apt-get install -y patch
+          python3 scripts/prepare_upstream.py
+
+      - name: Run release layout workloads and mmap ablation benchmark
+        working-directory: pocket-source
+        env:
+          SOURCE_SHA: ${{ needs.verify-source.outputs.source_sha }}
+        run: |
+          exec 3>&1
+          trap 'echo "::error::Release layout and mmap benchmark failed" >&3' ERR
+          out="$(mktemp)"
+          trap 'rm -f "$out"' EXIT
+          exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          cargo clippy --locked --manifest-path sdk/native/Cargo.toml --all-targets
+          cargo build --locked --release --manifest-path sdk/native/Cargo.toml --bin pocket_bench
+          ./sdk/native/target/release/pocket_bench --layout-workloads --frames 60 --warmup 5 > "$out"
+          python3 - "$out" "$SOURCE_SHA" >&3 <<'PY'
+          import json
+          import os
+          import sys
+
+          with open(sys.argv[1], "r", encoding="utf-8") as fh:
+              data = json.load(fh)
+          sha = sys.argv[2]
+          lines = [
+              f"### Release Layout Workloads & mmap Ablation (`{sha[:8]}`)",
+              "",
+              "#### 1. Starlight-style Layout Workloads",
+              "",
+              "| Workload | Frames (Changed) | p50 (µs) | p95 (µs) | p99 (µs) | Avg Return Bytes |",
+              "| --- | --- | --- | --- | --- | --- |",
+          ]
+          for name in [
+              "mount32FeedRows",
+              "update1FeedRow",
+              "mount341Views",
+              "mount5461Views",
+              "update1LeafIn5461Views",
+          ]:
+              w = data["workloads"][name]
+              d = w["durationUs"]
+              lines.append(
+                  f"| `{name}` | {int(w['frames'])} ({int(w['changedFrames'])}) | {int(d['p50'])} | {int(d['p95'])} | {int(d['p99'])} | {w['returnBytesAvg']:.1f} |"
+              )
+
+          lines += [
+              "",
+              "#### 2. mmap vs `read_to_end` File-Layer Ablation",
+              "",
+              "| Size / Mode | `read_to_end` p50 (µs) | `mmap` p50 (µs) | `read_to_end` Rust Heap (B) | `mmap` Rust Heap (B) |",
+              "| --- | --- | --- | --- | --- |",
+          ]
+          for size_label in ["1MiB", "16MiB", "64MiB"]:
+              for mode in ["headerOnly", "fullScan"]:
+                  entry = data["mmapAblation"]["fileLayer"][size_label][mode]
+                  lp50 = int(entry["legacyReadToEnd"]["timing"]["durationUs"]["p50"])
+                  mp50 = int(entry["mmap"]["timing"]["durationUs"]["p50"])
+                  lheap = int(entry["legacyReadToEnd"]["rustHeapBytes"])
+                  mheap = int(entry["mmap"]["rustHeapBytes"])
+                  lines.append(f"| `{size_label} {mode}` | {lp50} | {mp50} | {lheap} | {mheap} |")
+
+          e2e = data["mmapAblation"]["e2eBytecodePak16MiB"]
+          leg_d = e2e["legacyReadToEnd"]["durationUs"]
+          map_d = e2e["mmapLoadFiles"]["durationUs"]
+          lines += [
+              "",
+              "#### 3. End-to-End 16 MiB QJBC + PAK Package Load",
+              "",
+              f"- PAK bytes: `{int(e2e['pakBytes'])}`, QJBC bytes: `{int(e2e['qjbcBytes'])}`, intermediate Rust heap avoided: `{int(e2e['intermediateRustHeapBytesAvoided'])}` bytes",
+              f"- `legacyReadToEnd` (`std::fs::read` + `pocket_load_bytecode`): p50 `{int(leg_d['p50'])}` µs, p95 `{int(leg_d['p95'])}` µs, mean `{leg_d['mean']:.1f}` µs",
+              f"- `mmapLoadFiles` (`pocket_load_bytecode_files`): p50 `{int(map_d['p50'])}` µs, p95 `{int(map_d['p95'])}` µs, mean `{map_d['mean']:.1f}` µs",
+              "",
+          ]
+          report = "\n".join(lines)
+          print(report)
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as sfh:
+                  sfh.write(report + "\n")
+          PY
+
+      - *write_safe_summary
+
+      - *cleanup_source
+
   report-source-status:
     name: report-source-status
     if: ${{ always() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
@@ -1889,6 +2026,7 @@ jobs:
       - rust-and-js-vector-bench
       - flutter-vector-bench
       - retained-draw-list-acceptance
+      - layout-and-mmap-benchmark
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     environment: pocket-source-ci
@@ -1916,6 +2054,7 @@ jobs:
           RES_VEC_RUST_JS: ${{ needs.rust-and-js-vector-bench.result }}
           RES_VEC_FLUTTER: ${{ needs.flutter-vector-bench.result }}
           RES_DRAW_LIST: ${{ needs.retained-draw-list-acceptance.result }}
+          RES_LAYOUT_BENCH: ${{ needs.layout-and-mmap-benchmark.result }}
         run: |
           if [[ "$VERIFY_RESULT" != "success" || ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             {
@@ -1932,6 +2071,11 @@ jobs:
             draw-list-benchmark)
               required_lanes=(
                 "retained-draw-list-acceptance:$RES_DRAW_LIST"
+              )
+              ;;
+            layout-benchmark)
+              required_lanes=(
+                "layout-and-mmap-benchmark:$RES_LAYOUT_BENCH"
               )
               ;;
             visual-regression)
@@ -2025,6 +2169,7 @@ jobs:
             "rust-and-js-vector-bench:$RES_VEC_RUST_JS"
             "flutter-vector-bench:$RES_VEC_FLUTTER"
             "retained-draw-list-acceptance:$RES_DRAW_LIST"
+            "layout-and-mmap-benchmark:$RES_LAYOUT_BENCH"
           )
 
           {
