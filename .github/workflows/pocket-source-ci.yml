@@ -738,6 +738,12 @@ jobs:
           exec >/dev/null 2>&1
           unset GITHUB_ACTIONS
           log_file="/tmp/sdk-js-suites.log"
+          extra_targets=()
+          for candidate in packages/pocket_remote_log/test editor/test/remote_log.test.ts; do
+            if [[ -e "$candidate" ]]; then
+              extra_targets+=("$candidate")
+            fi
+          done
           if ! bun scripts/test_js.ts \
             packages/pocket_ui/test \
             packages/pocket_vn/test \
@@ -757,7 +763,8 @@ jobs:
             editor/test/preview_root_storage_startup.test.ts \
             editor/test/preview_idle_mini_app.test.ts \
             editor/test/preview_storage.test.ts \
-            editor/test/cloudflare_and_packages_studio.test.ts >"$log_file" 2>&1; then
+            editor/test/cloudflare_and_packages_studio.test.ts \
+            "${extra_targets[@]+"${extra_targets[@]}"}" >"$log_file" 2>&1; then
             cleaned_log="${log_file}.clean"
             sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' "$log_file" | tr -d '\r' | sed -E 's|^FAILED: .*/pocket-source/|FAILED: |' >"$cleaned_log"
             grep -E '^Isolated JS suites:|^FAILED:' "$cleaned_log" | head -n 60 >&3 || true
@@ -1136,6 +1143,38 @@ jobs:
           else
             echo "::error::FAIL: pocket_system back-edge regression suite" >&3
             printf -- '- **pocket_system back-edge regression suite**: FAIL\n' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: Analyze and test pocket_remote_log and host config
+        working-directory: pocket-source/sdk
+        run: |
+          exec 3>&1
+          trap 'echo "::error::FAIL: pocket_remote_log and host config" >&3' ERR
+          exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
+          log_file="/tmp/pocket-remote-log-dart.log"
+          : > "$log_file"
+          ok=true
+          if [[ -f packages/pocket_system/test/pocket_host_config_test.dart ]]; then
+            if ! (cd packages/pocket_system && flutter pub get --enforce-lockfile && flutter test --no-pub test/pocket_host_config_test.dart) >>"$log_file" 2>&1; then
+              ok=false
+            fi
+          fi
+          if [[ -f packages/pocket_remote_log/pubspec.yaml ]]; then
+            if ! (cd packages/pocket_remote_log && flutter pub get && flutter analyze --no-fatal-infos lib test && flutter test) >>"$log_file" 2>&1; then
+              ok=false
+            fi
+          fi
+          if [[ "$ok" == "true" ]]; then
+            echo "PASS: pocket_remote_log and host config" >&3
+            printf -- '- **pocket_remote_log and host config**: PASS\n' >> "$GITHUB_STEP_SUMMARY"
+            rm -f "$log_file"
+          else
+            echo "::error::FAIL: pocket_remote_log and host config" >&3
+            tail -n 80 "$log_file" >&3 || true
+            printf -- '- **pocket_remote_log and host config**: FAIL\n' >> "$GITHUB_STEP_SUMMARY"
+            rm -f "$log_file"
             exit 1
           fi
 
