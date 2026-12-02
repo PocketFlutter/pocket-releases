@@ -210,7 +210,7 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: |
           git -C pocket-source worktree remove --force "$GITHUB_WORKSPACE/pocket-source-baseline" 2>/dev/null || true
-          rm -rf pocket-source pocket-source-baseline pocket-visual-baseline pocket-visual-candidate pocket-visual-native-baseline pocket-visual-native-candidate pocket-visual-report "$RUNNER_TEMP"/pocket-studio-upgrade-diagnostics /tmp/pocket-native-* /tmp/native-test-build.jsonl /tmp/svg-fidelity-fixtures.json /tmp/flutter-bench.log /tmp/pocket-e2e-real-* 2>/dev/null || true
+          rm -rf pocket-source pocket-source-baseline pocket-visual-baseline pocket-visual-candidate pocket-visual-native-baseline pocket-visual-native-candidate pocket-visual-report "$RUNNER_TEMP"/pocket-studio-upgrade-diagnostics /tmp/pocket-native-* /tmp/native-test-build.jsonl /tmp/svg-fidelity-fixtures.json /tmp/flutter-bench.log /tmp/pocket-e2e-real-* /tmp/pocket-open-platform-p0-fixture 2>/dev/null || true
 
   architecture-and-rust:
     name: architecture-and-rust
@@ -827,20 +827,25 @@ jobs:
         run: |
           updates_present=false
           system_present=false
+          real_host_present=false
           if [[ -f sdk/packages/pocket_updates/test/platform_catalog_test.dart && -f sdk/packages/pocket_updates/test/launch_permit_test.dart ]]; then
             updates_present=true
           fi
           if [[ -f sdk/packages/pocket_system/test/system_host_platform_catalog_test.dart && -f sdk/packages/pocket_system/test/system_host_platform_catalog_coverage_test.dart ]]; then
             system_present=true
           fi
-          printf 'updates_present=%s\nsystem_present=%s\n' "$updates_present" "$system_present" >> "$GITHUB_OUTPUT"
-          if [[ "$updates_present" == true || "$system_present" == true ]]; then
+          if [[ -f sdk/scripts/tests/open_platform_p0_fixture.ts && -f sdk/packages/pocket_system/test/open_platform_real_host_ffi_test.dart ]]; then
+            real_host_present=true
+          fi
+          printf 'updates_present=%s\nsystem_present=%s\nreal_host_present=%s\n' "$updates_present" "$system_present" "$real_host_present" >> "$GITHUB_OUTPUT"
+          if [[ "$updates_present" == true || "$system_present" == true || "$real_host_present" == true ]]; then
             echo "any_present=true" >> "$GITHUB_OUTPUT"
           else
             echo "any_present=false" >> "$GITHUB_OUTPUT"
             echo "SKIP: SDK open-platform Dart suites not present in pinned source"
             printf -- '- **Open platform trust suite (pocket_updates)**: SKIP\n' >> "$GITHUB_STEP_SUMMARY"
             printf -- '- **Open platform host signed catalog suite**: SKIP\n' >> "$GITHUB_STEP_SUMMARY"
+            printf -- '- **Open platform P0.4 real-host acceptance suite**: SKIP\n' >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - if: steps.catalog-tests-check.outputs.any_present == 'true'
@@ -889,7 +894,7 @@ jobs:
             tests+=(test/pocket_open_platform_host_test.dart)
           fi
           analyze_targets=()
-          for candidate in lib/src/pocket_system_host.dart lib/src/pocket_system_host lib/src/pocket_platform_data.dart lib/src/pocket_platform_data "${tests[@]}"; do
+          for candidate in lib/src/pocket_system_host.dart lib/src/pocket_system_host lib/src/pocket_platform_data.dart lib/src/pocket_platform_data "${tests[@]}" test/open_platform_real_host_ffi_test.dart test/open_platform_real_host_harness.dart; do
             if [[ -e "$candidate" ]]; then
               analyze_targets+=("$candidate")
             fi
@@ -902,6 +907,129 @@ jobs:
           else
             echo "::error::FAIL: Open platform host signed catalog suite" >&3
             printf -- '- **Open platform host signed catalog suite**: FAIL\n' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - if: steps.catalog-tests-check.outputs.real_host_present == 'true'
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - if: steps.catalog-tests-check.outputs.real_host_present == 'true'
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.9
+
+      - if: steps.catalog-tests-check.outputs.real_host_present == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.1
+
+      - name: Build native FFI runtime and P0.4 acceptance fixture
+        if: steps.catalog-tests-check.outputs.real_host_present == 'true'
+        working-directory: pocket-source
+        run: |
+          exec 3>&1
+          phase="init"
+          trap 'echo "::error::Build native FFI runtime and P0.4 acceptance fixture failed (phase=${phase:-unknown})" >&3' ERR
+          exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
+          phase="apt_patch"
+          sudo apt-get update
+          sudo apt-get install -y patch
+          phase="prepare_upstream"
+          (
+            cd sdk &&
+            python3 scripts/prepare_upstream.py &&
+            bun install --frozen-lockfile --cwd .cache/pocketjs &&
+            npm install --ignore-scripts --legacy-peer-deps --no-audit --no-fund
+          )
+          phase="cargo_build_ffi"
+          cargo build --locked --manifest-path sdk/native/Cargo.toml --lib --bin pocketjs_bytecode
+          [[ -f sdk/native/target/debug/libpocket_flutter.so ]]
+          [[ -x sdk/native/target/debug/pocketjs_bytecode ]]
+          phase="build_p0_fixture"
+          rm -rf /tmp/pocket-open-platform-p0-fixture
+          (
+            cd sdk &&
+            POCKET_SOURCE_BUILD=1 \
+            POCKET_COMPILER_PATH="$GITHUB_WORKSPACE/pocket-source/sdk/.cache/pocketjs/tools/build.ts" \
+            POCKET_BYTECODE_BIN="$GITHUB_WORKSPACE/pocket-source/sdk/native/target/debug/pocketjs_bytecode" \
+            bun scripts/tests/open_platform_p0_fixture.ts /tmp/pocket-open-platform-p0-fixture
+          )
+          [[ -f /tmp/pocket-open-platform-p0-fixture/fixture.json ]]
+
+      - name: Verify open-platform P0.4 real-host acceptance suite
+        if: steps.catalog-tests-check.outputs.any_present == 'true'
+        working-directory: pocket-source/sdk/packages/pocket_system
+        env:
+          REAL_HOST_PRESENT: ${{ steps.catalog-tests-check.outputs.real_host_present }}
+          POCKET_REQUIRE_REAL: "1"
+          POCKET_OPEN_PLATFORM_REQUIRE_REAL: "1"
+          POCKET_OPEN_PLATFORM_P0_FIXTURE_DIR: /tmp/pocket-open-platform-p0-fixture
+          POCKET_NATIVE_LIBRARY: ${{ github.workspace }}/pocket-source/sdk/native/target/debug/libpocket_flutter.so
+        run: |
+          if [[ "$REAL_HOST_PRESENT" != "true" ]]; then
+            echo "SKIP: Open platform P0.4 real-host acceptance suite not present in pinned source"
+            printf -- '- **Open platform P0.4 real-host acceptance suite**: SKIP\n' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          exec 3>&1
+          log="$(mktemp)"
+          trap 'rm -f "$log"' EXIT
+          exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
+          [[ -f "$POCKET_NATIVE_LIBRARY" ]]
+          [[ -f "$POCKET_OPEN_PLATFORM_P0_FIXTURE_DIR/fixture.json" ]]
+          flutter pub get --enforce-lockfile
+          test_status=0
+          flutter test --no-pub --concurrency=1 --reporter json test/open_platform_real_host_ffi_test.dart >"$log" 2>&1 || test_status=$?
+          summary_ok=0
+          python3 - "$log" >&3 <<'PY' || summary_ok=$?
+          import json
+          import sys
+
+          passed = skipped = failed = 0
+          categories = {
+              "Compilation failed": "Dart compilation",
+              "Failed to load": "test load",
+              "Failed to load dynamic library": "native library load",
+              "Timed out waiting for stable visible label": "visible label timeout",
+              "Timed out waiting for host predicate": "host predicate timeout",
+              "release_revoked": "revocation boundary",
+              "launch_permit": "launch permit boundary",
+              "platform_catalog": "platform catalog boundary",
+              "Expected:": "expectation mismatch",
+              "is still pending": "pending timer",
+          }
+          matched = set()
+          with open(sys.argv[1], encoding="utf-8", errors="replace") as events:
+              for line in events:
+                  matched.update(label for key, label in categories.items() if key in line)
+                  try:
+                      event = json.loads(line)
+                  except json.JSONDecodeError:
+                      continue
+                  if not isinstance(event, dict) or event.get("type") != "testDone" or event.get("hidden"):
+                      continue
+                  if event.get("skipped"):
+                      skipped += 1
+                  elif event.get("result") == "success":
+                      passed += 1
+                  else:
+                      failed += 1
+          print(f"Open platform P0.4 real-host suite: {passed} passed, {skipped} skipped, {failed} failed")
+          if passed < 2 or skipped > 0 or failed > 0:
+              print(f"Redacted failure categories: {', '.join(sorted(matched)) or 'unclassified'}")
+          sys.exit(not (passed >= 2 and skipped == 0 and failed == 0))
+          PY
+          if [[ "$summary_ok" == 0 && "$test_status" == 0 ]]; then
+            echo "PASS: Open platform P0.4 real-host acceptance suite" >&3
+            printf -- '- **Open platform P0.4 real-host acceptance suite**: PASS\n' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::FAIL: Open platform P0.4 real-host acceptance suite" >&3
+            printf -- '- **Open platform P0.4 real-host acceptance suite**: FAIL\n' >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
 
