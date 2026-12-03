@@ -549,6 +549,7 @@ jobs:
           start = time.monotonic()
           deadline = start + timeout_sec
           vm_wait_since = None
+          exc_tail = 0
           timed_out = False
           buf = b""
 
@@ -565,7 +566,13 @@ jobs:
                           line = sanitize(raw_line.decode("utf-8", errors="replace") + "\n")
                           lf.write(line)
                           lf.flush()
-                          if pat.search(line):
+                          if "EXCEPTION CAUGHT BY FLUTTER TEST FRAMEWORK" in line or "The following " in line:
+                              exc_tail = 35
+                          if exc_tail > 0:
+                              sys.stdout.write(line)
+                              sys.stdout.flush()
+                              exc_tail -= 1
+                          elif pat.search(line):
                               sys.stdout.write(line)
                               sys.stdout.flush()
                           if "Waiting for VM Service port to be available" in line:
