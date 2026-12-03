@@ -29,6 +29,7 @@ on:
           - all
           - open-sdk
           - remote-log
+          - cos-cloudflare
 
 permissions:
   contents: read
@@ -304,6 +305,93 @@ jobs:
           rm -f "$log_file"
           printf 'Remote Log package %s is %s\n' "$package" "$status" >&3
           printf -- '- **Remote Log package (`%s`)**: %s\n' "$package" "$status" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Release COS & Cloudflare packages only
+        if: inputs.target == 'cos-cloudflare'
+        working-directory: pocket-source
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          exec 3>&1
+          log_file="$RUNNER_TEMP/cos-cf-pkg.log"
+          trap 'rc=$?; if [[ $rc -ne 0 && -f "$log_file" ]]; then tail -n 80 "$log_file" >&3 || true; fi; rm -f "$log_file"; echo "::error::Release COS & Cloudflare packages only failed" >&3' ERR
+          exec >"$log_file" 2>&1
+          unset GITHUB_ACTIONS
+          scratch="$(mktemp -d)"
+          trap 'rm -rf "$scratch"' EXIT
+          registry=https://npm.pkg.github.com
+          repository_url=https://github.com/PocketFlutter/pocket-releases.git
+          node sdk/scripts/package_github_packages.mjs --out "$scratch/staged" --repository-url "$repository_url" > "$scratch/catalog.json"
+
+          cd "$scratch"
+          mkdir remote
+          summary_lines=""
+          for slug in cos cloudflare; do
+            manifest="$scratch/staged/$slug/package.json"
+            package="$(jq -er --arg slug "$slug" 'select(.name == ("@pocketflutter/" + $slug)) | .name + "@" + .version' "$manifest")"
+            version="${package##*@}"
+            npm pack "./staged/$slug" --registry "$registry" --ignore-scripts --json > "pack-$slug.json"
+            archive="$(jq -er '.[0].filename' "pack-$slug.json")"
+            status=pending
+            if npm pack "$package" --registry "$registry" --ignore-scripts --prefer-online --pack-destination "$PWD/remote" --json > "remote-$slug.json" 2> "remote-$slug.err"; then
+              remote_archive="$(jq -er '.[0].filename' "remote-$slug.json")"
+              gzip -dc "$archive" > "local-$slug.tar"
+              gzip -dc "remote/$remote_archive" > "remote-$slug.tar"
+              if ! cmp -s "local-$slug.tar" "remote-$slug.tar"; then
+                echo "::error::$package is already published with different contents" >&3
+                exit 1
+              fi
+              status=published
+            elif ! jq -e '.error.code == "E404" or .error.code == "ETARGET"' "remote-$slug.json" > /dev/null 2>&1 &&
+                 ! rg -q '^npm (error|ERR!) code (E404|ETARGET)$' "remote-$slug.err"; then
+              echo "::error::Failed to query existing $package tarball from GitHub Packages" >&3
+              exit 1
+            fi
+
+            verify_one() {
+              local directory="$1"
+              local dependency="$2"
+              mkdir -p "$directory"
+              jq -n --arg key "@pocket/$slug" --arg dep "$dependency" '{
+                name: "pocket-cos-cf-consumer",
+                private: true,
+                dependencies: {($key): $dep}
+              }' > "$directory/package.json"
+              (
+                cd "$directory"
+                npm install --ignore-scripts --no-audit --prefer-online
+                SLUG="$slug" PKG_VER="$version" bun - <<'BUN'
+          import { strictEqual } from "node:assert";
+          import { readFileSync, realpathSync } from "node:fs";
+          import { join } from "node:path";
+
+          const consumer = realpathSync(process.cwd());
+          const slug = process.env.SLUG!;
+          const pkgDir = join(consumer, "node_modules", "@pocket", slug);
+          strictEqual(realpathSync(pkgDir), pkgDir);
+          const manifest = JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf8"));
+          strictEqual(manifest.name, `@pocketflutter/${slug}`);
+          strictEqual(manifest.version, process.env.PKG_VER);
+          strictEqual(Bun.resolveSync(`@pocket/${slug}`, consumer), join(pkgDir, "src/index.ts"));
+          console.log(`Verified ${manifest.name}@${manifest.version}`);
+          BUN
+              )
+            }
+
+            verify_one "staged-$slug" "file:$scratch/$archive"
+            if [[ "$MODE" == publish ]]; then
+              if [[ "$status" == pending ]]; then
+                npm publish "./$archive" --registry "$registry" --ignore-scripts
+                status=published
+              fi
+              verify_one "registry-$slug" "npm:$package"
+            fi
+            printf 'Package %s is %s\n' "$package" "$status" >&3
+            summary_lines="${summary_lines}- **${package}**: ${status}"$'\n'
+          done
+          rm -f "$log_file"
+          printf '%s' "$summary_lines" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Remove private source checkout
         if: always()
