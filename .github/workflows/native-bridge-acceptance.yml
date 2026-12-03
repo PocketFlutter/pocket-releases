@@ -405,27 +405,76 @@ jobs:
           test -n "$sim_udid"
           echo "Selected iOS Simulator UDID=$sim_udid" >&3
 
-          stage="boot_simulator"
-          echo "Stage: booting simulator $sim_udid" >&3
-          xcrun simctl boot "$sim_udid" || true
-          perl -e 'alarm shift; exec @ARGV' 180 xcrun simctl bootstatus "$sim_udid" -b
-          echo "Stage: simulator booted" >&3
-
           stage="flutter_pub_get"
           flutter pub get
 
+          stage="prebuild_simulator_binary"
+          echo "Stage: prebuilding simulator test binary" >&3
+          flutter build ios --simulator --debug --no-pub -t integration_test/vr_native_bridge_simulator_test.dart
+          echo "Stage: simulator binary prebuilt" >&3
+
+          stage="boot_simulator"
+          echo "Stage: shutting down stale simulators and booting $sim_udid" >&3
+          xcrun simctl shutdown all || true
+          xcrun simctl boot "$sim_udid" || true
+          perl -e 'alarm shift; exec @ARGV' 180 xcrun simctl bootstatus "$sim_udid" -b
+          open -a Simulator --args -CurrentDeviceUDID "$sim_udid" || true
+          sleep 5
+          echo "Stage: simulator booted" >&3
+
           stage="flutter_integration_test"
-          echo "Stage: running vr_native_bridge_simulator_test" >&3
+          bin_arg=""
+          if flutter test --help 2>&1 | grep -q -- '--use-application-binary'; then
+            if [[ -d "build/ios/iphonesimulator/Runner.app" ]]; then
+              bin_arg="--use-application-binary=build/ios/iphonesimulator/Runner.app"
+            fi
+          fi
+          echo "Stage: running vr_native_bridge_simulator_test (bin_arg=${bin_arg:-none})" >&3
+
+          run_sim_test() {
+            local rc=0
+            : > "$RUNNER_TEMP/ios-sim-verbose.log"
+            perl -e 'alarm shift; exec @ARGV' 300 \
+              flutter test --no-pub ${bin_arg:+"$bin_arg"} --timeout 150s --reporter expanded -v integration_test/vr_native_bridge_simulator_test.dart -d "$sim_udid" 2>&1 \
+              | python3 -u -c '
+          import os, re, sys
+          ws = os.environ.get("GITHUB_WORKSPACE", "")
+          hm = os.environ.get("HOME", "")
+          log_path = os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "ios-sim-verbose.log")
+          pat = re.compile(r"00:|\[vr_sim_test\]|simctl|Installing|Launching|VM Service|Observatory|Runner\.app|All tests passed|Some tests failed|Error|ERROR|Exception|EXCEPTION|Failed|FAILED|TimeoutException|Test failed")
+          with open(log_path, "w", encoding="utf-8", errors="replace") as lf:
+              for line in sys.stdin:
+                  clean = line.replace(ws, "<ws>").replace(hm, "<home>")
+                  lf.write(clean)
+                  lf.flush()
+                  if pat.search(clean):
+                      sys.stdout.write(clean)
+                      sys.stdout.flush()
+          ' >&3 || rc=$?
+            return "$rc"
+          }
+
           test_status=0
-          perl -e 'alarm shift; exec @ARGV' 1200 \
-            flutter test --no-pub --timeout 150s --reporter expanded integration_test/vr_native_bridge_simulator_test.dart -d "$sim_udid" 2>&1 \
-            | python3 -u -c 'import os,sys; ws=os.environ.get("GITHUB_WORKSPACE",""); hm=os.environ.get("HOME",""); [sys.stdout.write(l.replace(ws,"<ws>").replace(hm,"<home>")) or sys.stdout.flush() for l in sys.stdin]' >&3 || test_status=$?
+          run_sim_test || test_status=$?
+          if [[ "$test_status" == 142 && -n "$bin_arg" ]]; then
+            echo "Stage: attempt 1 timed out (exit=142); rebooting $sim_udid for clean retry" >&3
+            tail -n 40 "$RUNNER_TEMP/ios-sim-verbose.log" >&3 || true
+            xcrun simctl shutdown "$sim_udid" || true
+            xcrun simctl boot "$sim_udid" || true
+            perl -e 'alarm shift; exec @ARGV' 180 xcrun simctl bootstatus "$sim_udid" -b
+            sleep 3
+            test_status=0
+            run_sim_test || test_status=$?
+          fi
           echo "Stage: vr_native_bridge_simulator_test exited $test_status" >&3
-          rm -f "$log" /tmp/ios-sim-test.jsonl
           if [[ "$test_status" != 0 ]]; then
+            echo "Last 40 redacted lines from simulator run:" >&3
+            tail -n 40 "$RUNNER_TEMP/ios-sim-verbose.log" >&3 || true
+            rm -f "$log" "$RUNNER_TEMP/ios-sim-verbose.log" /tmp/ios-sim-test.jsonl
             echo "::error::iOS Simulator vr_native_bridge_simulator_test failed (exit=$test_status)" >&3
             exit "$test_status"
           fi
+          rm -f "$log" "$RUNNER_TEMP/ios-sim-verbose.log" /tmp/ios-sim-test.jsonl
 
       - name: Record summary
         if: always()
@@ -434,4 +483,4 @@ jobs:
 
       - name: Remove private source checkout
         if: always()
-        run: rm -rf pocket-source /tmp/ios-sim-test.jsonl
+        run: rm -rf pocket-source /tmp/ios-sim-test.jsonl "$RUNNER_TEMP/ios-sim-verbose.log" "$RUNNER_TEMP/ios-sim-test.log"
