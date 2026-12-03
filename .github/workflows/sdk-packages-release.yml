@@ -28,6 +28,7 @@ on:
         options:
           - all
           - open-sdk
+          - remote-log
 
 permissions:
   contents: read
@@ -220,6 +221,91 @@ jobs:
           fi
           printf 'Open SDK package %s is %s (UI %s)\n' "$package" "$status" "$ui" >&3
           printf 'Open SDK package `%s` is **%s**. Verified UI dependency `%s`.\n' "$package" "$status" "$ui" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Release Remote Log package only
+        if: inputs.target == 'remote-log'
+        working-directory: pocket-source
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          exec 3>&1
+          log_file="$RUNNER_TEMP/remote-log-pkg.log"
+          trap 'rc=$?; if [[ $rc -ne 0 && -f "$log_file" ]]; then tail -n 80 "$log_file" >&3 || true; fi; rm -f "$log_file"; echo "::error::Release Remote Log package only failed" >&3' ERR
+          exec >"$log_file" 2>&1
+          unset GITHUB_ACTIONS
+          scratch="$(mktemp -d)"
+          trap 'rm -rf "$scratch"' EXIT
+          registry=https://npm.pkg.github.com
+          repository_url=https://github.com/PocketFlutter/pocket-releases.git
+          node sdk/scripts/package_github_packages.mjs --out "$scratch/staged" --repository-url "$repository_url" > "$scratch/catalog.json"
+          manifest="$scratch/staged/remote_log/package.json"
+          package="$(jq -er 'select(.name == "@pocketflutter/remote_log") | .name + "@" + .version' "$manifest")"
+
+          cd "$scratch"
+          npm pack ./staged/remote_log --registry "$registry" --ignore-scripts --json > pack.json
+          archive="$(jq -er '.[0].filename' pack.json)"
+          status=pending
+          mkdir remote
+          if npm pack "$package" --registry "$registry" --ignore-scripts --prefer-online --pack-destination "$PWD/remote" --json > remote.json 2> remote.err; then
+            remote_archive="$(jq -er '.[0].filename' remote.json)"
+            gzip -dc "$archive" > local.tar
+            gzip -dc "remote/$remote_archive" > remote.tar
+            if ! cmp -s local.tar remote.tar; then
+              echo "::error::$package is already published with different contents" >&3
+              exit 1
+            fi
+            status=published
+          elif ! jq -e '.error.code == "E404" or .error.code == "ETARGET"' remote.json > /dev/null 2>&1 &&
+               ! rg -q '^npm (error|ERR!) code (E404|ETARGET)$' remote.err; then
+            echo "::error::Failed to query existing $package tarball from GitHub Packages" >&3
+            exit 1
+          fi
+
+          verify_consumer() {
+            local directory="$1"
+            local dependency="$2"
+            mkdir "$directory"
+            jq -n --arg dependency "$dependency" '{
+              name: "pocket-remote-log-consumer",
+              private: true,
+              dependencies: {"@pocket/remote_log": $dependency}
+            }' > "$directory/package.json"
+            (
+              cd "$directory"
+              npm install --ignore-scripts --no-audit --prefer-online
+              REMOTE_LOG_VERSION="${package##*@}" bun - <<'BUN'
+          import { ok, strictEqual } from "node:assert";
+          import { existsSync, readFileSync, realpathSync } from "node:fs";
+          import { join } from "node:path";
+
+          const consumer = realpathSync(process.cwd());
+          const pkgDir = join(consumer, "node_modules/@pocket/remote_log");
+          strictEqual(realpathSync(pkgDir), pkgDir);
+          const manifest = JSON.parse(readFileSync(join(pkgDir, "package.json"), "utf8"));
+          strictEqual(manifest.name, "@pocketflutter/remote_log");
+          strictEqual(manifest.version, process.env.REMOTE_LOG_VERSION);
+          ok(existsSync(join(pkgDir, "WIKI.md")), "Expected WIKI.md inside installed package");
+          ok(existsSync(join(pkgDir, "README.md")), "Expected README.md inside installed package");
+          strictEqual(Bun.resolveSync("@pocket/remote_log", consumer), join(pkgDir, "src/index.ts"));
+          console.log("Verified @pocketflutter/remote_log tarball, Wiki, and Bun resolution");
+          BUN
+            )
+          }
+
+          verify_consumer staged-consumer "file:$scratch/$archive"
+          if [[ "$MODE" == publish ]]; then
+            if [[ "$status" == pending ]]; then
+              npm publish "./$archive" --registry "$registry" --ignore-scripts
+              status=published
+            fi
+            verify_consumer registry-consumer "npm:$package"
+          fi
+          rm -f "$log_file"
+          printf 'Remote Log package %s is %s
+' "$package" "$status" >&3
+          printf -- '- **Remote Log package (`%s`)**: %s
+' "$package" "$status" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Remove private source checkout
         if: always()
