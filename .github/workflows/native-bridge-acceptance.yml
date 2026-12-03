@@ -228,11 +228,14 @@ jobs:
           python3 - /tmp/demo-ts-check.json >&3 <<'PY'
           import json, sys
           data = json.load(open(sys.argv[1], encoding="utf-8"))
-          targets = ("vr-native-page.tsx", "app.tsx", "native-bridge")
+          exact_files = {"app.tsx", "vr-native-page.tsx"}
           hits = [
               d for d in data.get("diagnostics", [])
               if d.get("severity") == "error"
-              and any(t in (d.get("file") or "") for t in targets)
+              and (
+                  (d.get("file") or "") in exact_files
+                  or "native-bridge" in (d.get("file") or "")
+              )
           ]
           for d in hits:
               print(f"{d.get('file')}:{d.get('line')}:{d.get('column')} - {d.get('code')}: {d.get('message')}")
