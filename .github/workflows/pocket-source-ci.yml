@@ -581,6 +581,9 @@ jobs:
           if [[ -f packages/pocket_surfaces/test/platform_catalog.test.ts ]]; then
             suites+=(packages/pocket_surfaces/test/platform_catalog.test.ts)
           fi
+          if [[ -f packages/pocket_surfaces/test/runtime_p21.test.ts ]]; then
+            suites+=(packages/pocket_surfaces/test/runtime_p21.test.ts)
+          fi
           if [[ ${#suites[@]} -eq 0 ]]; then
             echo "SKIP: surfaces open platform suites not present in pinned source"
             printf -- '- **Surfaces launch permit suite**: SKIP\n' >> "$GITHUB_STEP_SUMMARY"
@@ -720,6 +723,9 @@ jobs:
           exec >/dev/null 2>&1
           unset GITHUB_ACTIONS
           bun test packages/pocket_open_sdk/test/client.test.ts
+          if [[ -f packages/pocket_open_sdk/test/open_p21_runtime.test.ts ]]; then
+            bun test packages/pocket_open_sdk/test/open_p21_runtime.test.ts
+          fi
           bun test scripts/tests/build_guest_open_sdk.test.ts
           bun test scripts/tests/package_registry.test.ts -t "official SDK packages deterministically"
 
@@ -1081,6 +1087,18 @@ jobs:
         run: |
           exec 3>&1
           trap 'echo "::error::Analyze and test pocket_services failed" >&3' ERR
+          exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
+          flutter pub get --enforce-lockfile
+          flutter analyze --no-fatal-infos lib test
+          flutter test
+
+      - name: Analyze and test pocket_permissions
+        working-directory: pocket-source/sdk/packages/pocket_permissions
+        run: |
+          [[ -d test ]] || exit 0
+          exec 3>&1
+          trap 'echo "::error::Analyze and test pocket_permissions failed" >&3' ERR
           exec >/dev/null 2>&1
           unset GITHUB_ACTIONS
           flutter pub get --enforce-lockfile
