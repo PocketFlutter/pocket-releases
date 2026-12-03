@@ -242,7 +242,7 @@ jobs:
         run: |
           exec 3>&1
           log="/tmp/android-bridge-build.log"
-          trap 'echo "::error::Android :pocket_native_bridge:assembleDebug failed" >&3; sed -E "s|$GITHUB_WORKSPACE|<ws>|g; s|$HOME|<home>|g" "$log" | tail -n 35 >&3 || true; rm -rf "$log" "$RUNNER_TEMP/bridge-android-check"' ERR
+          trap 'echo "::error::Android :pocket_native_bridge:assembleDebug failed" >&3; sed -E "s|$GITHUB_WORKSPACE|<ws>|g; s|$HOME|<home>|g" "$log" | tail -n 35 >&3 || true; rm -rf "$log" "$RUNNER_TEMP/bridge_android_check"' ERR
           exec >"$log" 2>&1
           unset GITHUB_ACTIONS
           sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
@@ -255,9 +255,9 @@ jobs:
               "$sdkmanager_bin" "cmake;3.22.1"
             fi
           fi
-          rm -rf "$RUNNER_TEMP/bridge-android-check"
-          flutter create --no-pub --platforms=android --org dev.pocketjs.check "$RUNNER_TEMP/bridge-android-check"
-          python3 - "$RUNNER_TEMP/bridge-android-check/pubspec.yaml" "$GITHUB_WORKSPACE/pocket-source/sdk/packages/pocket_native_bridge" <<'PY'
+          rm -rf "$RUNNER_TEMP/bridge_android_check"
+          flutter create --no-pub --platforms=android --org dev.pocketjs.check "$RUNNER_TEMP/bridge_android_check"
+          python3 - "$RUNNER_TEMP/bridge_android_check/pubspec.yaml" "$GITHUB_WORKSPACE/pocket-source/sdk/packages/pocket_native_bridge" <<'PY'
           import sys
           pubspec, pkg_path = sys.argv[1], sys.argv[2]
           text = open(pubspec, encoding="utf-8").read()
@@ -268,13 +268,13 @@ jobs:
           open(pubspec, "w", encoding="utf-8").write(text.replace(target, target + dep, 1))
           PY
           (
-            cd "$RUNNER_TEMP/bridge-android-check"
+            cd "$RUNNER_TEMP/bridge_android_check"
             flutter pub get
             flutter build apk --config-only --debug
             cd android
             ./gradlew :pocket_native_bridge:assembleDebug --no-daemon
           )
-          rm -rf "$log" "$RUNNER_TEMP/bridge-android-check"
+          rm -rf "$log" "$RUNNER_TEMP/bridge_android_check"
           echo "Android :pocket_native_bridge:assembleDebug: PASS" >&3
 
       - name: Record summary
@@ -284,7 +284,7 @@ jobs:
 
       - name: Remove private source checkout
         if: always()
-        run: rm -rf pocket-source /tmp/bridge-dart-test.jsonl /tmp/demo-vr-test.jsonl "$RUNNER_TEMP/bridge-android-check"
+        run: rm -rf pocket-source /tmp/bridge-dart-test.jsonl /tmp/demo-vr-test.jsonl "$RUNNER_TEMP/bridge_android_check"
 
   ios-simulator-acceptance:
     name: ios-simulator-acceptance
