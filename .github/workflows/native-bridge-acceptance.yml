@@ -216,7 +216,7 @@ jobs:
         working-directory: pocket-source/sdk
         run: |
           exec 3>&1
-          trap 'echo "::error::JS native_bridge.test.ts failed" >&3' ERR
+          trap 'echo "::error::JS native_bridge.test.ts or demo/js typecheck failed" >&3' ERR
           exec >/dev/null 2>&1
           unset GITHUB_ACTIONS
           sudo apt-get update && sudo apt-get install -y patch
@@ -224,6 +224,8 @@ jobs:
           bun install --frozen-lockfile --cwd .cache/pocketjs
           npm install --ignore-scripts --legacy-peer-deps --no-audit --no-fund
           bun test packages/pocket_ui/test/native_bridge.test.ts >&3
+          node scripts/check_project.mjs --typecheck-only ../demo/js 2>&1 \
+            | sed -E "s|$GITHUB_WORKSPACE|<ws>|g; s|$HOME|<home>|g" >&3
 
       - name: Run Rust nativeView smoke tests
         if: ${{ !cancelled() }}
