@@ -18,6 +18,7 @@
 | 查询已发布的 SDK 性能改动及生效条件 | [已发布的 SDK 优化](SDK-Optimizations.md) |
 | 给旧 App 或 Game 升级 SDK 并逐项优化 | [旧项目升级与性能优化](Optimize-Existing-Projects.md) |
 | 部署 Web 或微信产物、发布签名更新 | [部署与更新](Deployment-and-Updates.md) |
+| 局域网开发时自动回写远程日志回调、实时看 Flutter 与 Guest 日志 | [局域网远程日志调试](LAN-Remote-Log.md) |
 | 查 API、定位问题、核对版本差异 | [API 与排障](API-and-Troubleshooting.md) |
 
 ### 版本与证据
