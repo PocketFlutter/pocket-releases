@@ -165,6 +165,7 @@ jobs:
           rm -f "$log"
 
       - name: Test pocket_flutter nativeView contract
+        if: ${{ !cancelled() }}
         working-directory: pocket-source/sdk/packages/pocket_flutter
         timeout-minutes: 5
         run: |
@@ -179,6 +180,7 @@ jobs:
           echo "pocket_flutter nativeView tests: PASS" >&3
 
       - name: Analyze and test Showcase vr_native_bridge_showcase_test
+        if: ${{ !cancelled() }}
         working-directory: pocket-source/demo
         timeout-minutes: 5
         run: |
@@ -210,6 +212,7 @@ jobs:
           rm -f "$log"
 
       - name: Run JS SDK native_bridge suite
+        if: ${{ !cancelled() }}
         working-directory: pocket-source/sdk
         run: |
           exec 3>&1
@@ -223,6 +226,7 @@ jobs:
           bun test packages/pocket_ui/test/native_bridge.test.ts >&3
 
       - name: Run Rust nativeView smoke tests
+        if: ${{ !cancelled() }}
         working-directory: pocket-source
         run: |
           exec 3>&1
@@ -233,6 +237,7 @@ jobs:
           echo "Rust surfaces_and_shapes tests: PASS" >&3
 
       - name: Compile Android JNI C99 and Kotlin plugin (:pocket_native_bridge:assembleDebug)
+        if: ${{ !cancelled() }}
         working-directory: pocket-source/demo
         run: |
           exec 3>&1
@@ -408,11 +413,6 @@ jobs:
           stage="flutter_pub_get"
           flutter pub get
 
-          stage="prebuild_simulator_binary"
-          echo "Stage: prebuilding simulator test binary" >&3
-          flutter build ios --simulator --debug --no-pub -t integration_test/vr_native_bridge_simulator_test.dart
-          echo "Stage: simulator binary prebuilt" >&3
-
           stage="boot_simulator"
           echo "Stage: shutting down stale simulators and booting $sim_udid" >&3
           xcrun simctl shutdown all || true
@@ -423,25 +423,21 @@ jobs:
           echo "Stage: simulator booted" >&3
 
           stage="flutter_integration_test"
-          bin_arg=""
-          if flutter test --help 2>&1 | grep -q -- '--use-application-binary'; then
-            if [[ -d "build/ios/iphonesimulator/Runner.app" ]]; then
-              bin_arg="--use-application-binary=build/ios/iphonesimulator/Runner.app"
-            fi
-          fi
-          echo "Stage: running vr_native_bridge_simulator_test (bin_arg=${bin_arg:-none})" >&3
+          echo "Stage: running vr_native_bridge_simulator_test (attempt 1)" >&3
 
           run_sim_test() {
+            local timeout_sec="$1"
+            local extra_arg="$2"
             local rc=0
             : > "$RUNNER_TEMP/ios-sim-verbose.log"
-            perl -e 'alarm shift; exec @ARGV' 300 \
-              flutter test --no-pub ${bin_arg:+"$bin_arg"} --timeout 150s --reporter expanded -v integration_test/vr_native_bridge_simulator_test.dart -d "$sim_udid" 2>&1 \
+            perl -e 'alarm shift; exec @ARGV' "$timeout_sec" \
+              flutter test --no-pub ${extra_arg:+"$extra_arg"} --timeout 150s --reporter expanded -v integration_test/vr_native_bridge_simulator_test.dart -d "$sim_udid" 2>&1 \
               | python3 -u -c '
           import os, re, sys
           ws = os.environ.get("GITHUB_WORKSPACE", "")
           hm = os.environ.get("HOME", "")
           log_path = os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "ios-sim-verbose.log")
-          pat = re.compile(r"00:|\[vr_sim_test\]|simctl|Installing|Launching|VM Service|Observatory|Runner\.app|All tests passed|Some tests failed|Error|ERROR|Exception|EXCEPTION|Failed|FAILED|TimeoutException|Test failed")
+          pat = re.compile(r"00:|\[vr_sim_test\]|Xcode build|simctl|Installing|Launching|VM Service|Observatory|Runner\.app|All tests passed|Some tests failed|Error|ERROR|Exception|EXCEPTION|Failed|FAILED|TimeoutException|Test failed")
           with open(log_path, "w", encoding="utf-8", errors="replace") as lf:
               for line in sys.stdin:
                   clean = line.replace(ws, "<ws>").replace(hm, "<home>")
@@ -455,16 +451,18 @@ jobs:
           }
 
           test_status=0
-          run_sim_test || test_status=$?
-          if [[ "$test_status" == 142 && -n "$bin_arg" ]]; then
-            echo "Stage: attempt 1 timed out (exit=142); rebooting $sim_udid for clean retry" >&3
-            tail -n 40 "$RUNNER_TEMP/ios-sim-verbose.log" >&3 || true
-            xcrun simctl shutdown "$sim_udid" || true
-            xcrun simctl boot "$sim_udid" || true
-            perl -e 'alarm shift; exec @ARGV' 180 xcrun simctl bootstatus "$sim_udid" -b
-            sleep 3
-            test_status=0
-            run_sim_test || test_status=$?
+          run_sim_test 900 "" || test_status=$?
+          if [[ "$test_status" == 142 && -d "build/ios/iphonesimulator/Runner.app" ]]; then
+            if flutter test --help 2>&1 | grep -q -- '--use-application-binary'; then
+              echo "Stage: attempt 1 timed out (exit=142); rebooting $sim_udid for clean retry with prebuilt Runner.app" >&3
+              tail -n 40 "$RUNNER_TEMP/ios-sim-verbose.log" >&3 || true
+              xcrun simctl shutdown "$sim_udid" || true
+              xcrun simctl boot "$sim_udid" || true
+              perl -e 'alarm shift; exec @ARGV' 180 xcrun simctl bootstatus "$sim_udid" -b
+              sleep 3
+              test_status=0
+              run_sim_test 300 "--use-application-binary=build/ios/iphonesimulator/Runner.app" || test_status=$?
+            fi
           fi
           echo "Stage: vr_native_bridge_simulator_test exited $test_status" >&3
           if [[ "$test_status" != 0 ]]; then
