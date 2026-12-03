@@ -120,6 +120,17 @@ jobs:
           rm -f "$log_file"
           echo "PASS: pocket_system host config & pocket_remote_log Dart tests" >&3
 
+      - name: Install SDK JS dependencies
+        working-directory: pocket-source/sdk
+        run: |
+          exec 3>&1
+          log_file="$RUNNER_TEMP/remote-log-bun-install.log"
+          trap 'rc=$?; if [[ $rc -ne 0 && -f "$log_file" ]]; then tail -n 60 "$log_file" >&3 || true; fi; rm -f "$log_file"; echo "::error::bun install failed" >&3' ERR
+          exec >"$log_file" 2>&1
+          unset GITHUB_ACTIONS
+          bun install --frozen-lockfile --cwd .
+          rm -f "$log_file"
+
       - name: Run JS, Studio E2E & exporter tests
         working-directory: pocket-source/sdk
         run: |
