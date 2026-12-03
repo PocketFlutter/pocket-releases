@@ -140,53 +140,84 @@ jobs:
 
       - name: Analyze and test pocket_native_bridge package
         working-directory: pocket-source/sdk/packages/pocket_native_bridge
+        timeout-minutes: 5
         run: |
           exec 3>&1
           log="/tmp/bridge-dart.log"
-          trap 'echo "::error::pocket_native_bridge analyze/test failed" >&3; tail -n 30 "$log" >&3 || true; rm -f "$log"' ERR
+          trap 'echo "::error::pocket_native_bridge analyze/test failed" >&3; sed -E "s|$GITHUB_WORKSPACE|<ws>|g; s|$HOME|<home>|g" "$log" | tail -n 40 >&3 || true; rm -f "$log"' ERR
           exec >"$log" 2>&1
           unset GITHUB_ACTIONS
           flutter pub get
           flutter analyze --no-fatal-infos lib test
-          flutter test --reporter json > /tmp/bridge-dart-test.jsonl
+          test_rc=0
+          flutter test --no-pub --concurrency=1 --timeout 20s --reporter json > /tmp/bridge-dart-test.jsonl 2>>"$log" || test_rc=$?
           python3 - /tmp/bridge-dart-test.jsonl >&3 <<'PY'
-          import json, sys
+          import json, re, sys
+          tests = {}
+          done = set()
+          errors = []
           passed = failed = skipped = 0
           for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
               try:
                   ev = json.loads(line)
               except Exception:
                   continue
-              if ev.get("type") == "testDone" and not ev.get("hidden", False):
-                  if ev.get("skipped"): skipped += 1
-                  elif ev.get("result") == "success": passed += 1
-                  else: failed += 1
+              t = ev.get("type")
+              if t == "testStart":
+                  info = ev.get("test", {})
+                  tests[info.get("id")] = info.get("name", "")
+              elif t == "error":
+                  tid = ev.get("testID")
+                  msg = re.sub(r"/[^\s:]+/pocket-source/", "<ws>/", str(ev.get("error", "")))
+                  errors.append((tests.get(tid, f"id={tid}"), msg[:400]))
+              elif t == "testDone" and not ev.get("hidden", False):
+                  tid = ev.get("testID")
+                  done.add(tid)
+                  if ev.get("skipped"):
+                      skipped += 1
+                  elif ev.get("result") == "success":
+                      passed += 1
+                  else:
+                      failed += 1
+          incomplete = [name for tid, name in tests.items() if tid not in done and name and not name.startswith("loading ")]
           print(f"pocket_native_bridge Dart tests: {passed} passed, {skipped} skipped, {failed} failed")
-          if failed: sys.exit(1)
+          for name, msg in errors[:5]:
+              print(f"ERROR [{name}]: {msg}")
+          for name in incomplete[:5]:
+              print(f"INCOMPLETE: {name}")
+          if failed or errors or incomplete or passed == 0:
+              sys.exit(1)
           PY
+          [[ "$test_rc" == 0 ]]
           rm -f "$log"
 
       - name: Test pocket_flutter nativeView contract
         working-directory: pocket-source/sdk/packages/pocket_flutter
+        timeout-minutes: 5
         run: |
           exec 3>&1
-          trap 'echo "::error::pocket_native_view_test failed" >&3' ERR
-          exec >/dev/null 2>&1
+          log="/tmp/flutter-native-view.log"
+          trap 'echo "::error::pocket_native_view_test failed" >&3; tail -n 30 "$log" >&3 || true; rm -f "$log"' ERR
+          exec >"$log" 2>&1
           unset GITHUB_ACTIONS
           flutter pub get
-          flutter test test/pocket_native_view_test.dart
+          flutter test --no-pub --timeout 20s test/pocket_native_view_test.dart
+          rm -f "$log"
           echo "pocket_flutter nativeView tests: PASS" >&3
 
       - name: Analyze and test Showcase vr_native_bridge_showcase_test
         working-directory: pocket-source/demo
+        timeout-minutes: 5
         run: |
           exec 3>&1
-          trap 'echo "::error::vr_native_bridge_showcase_test failed" >&3' ERR
-          exec >/dev/null 2>&1
+          log="/tmp/demo-vr-analyze.log"
+          trap 'echo "::error::vr_native_bridge_showcase_test failed" >&3; tail -n 30 "$log" >&3 || true; rm -f "$log"' ERR
+          exec >"$log" 2>&1
           unset GITHUB_ACTIONS
           flutter pub get --enforce-lockfile
           flutter analyze --no-fatal-infos lib test
-          flutter test --reporter json test/vr_native_bridge_showcase_test.dart > /tmp/demo-vr-test.jsonl
+          test_rc=0
+          flutter test --no-pub --timeout 20s --reporter json test/vr_native_bridge_showcase_test.dart > /tmp/demo-vr-test.jsonl 2>>"$log" || test_rc=$?
           python3 - /tmp/demo-vr-test.jsonl >&3 <<'PY'
           import json, sys
           passed = failed = skipped = 0
@@ -200,8 +231,10 @@ jobs:
                   elif ev.get("result") == "success": passed += 1
                   else: failed += 1
           print(f"Showcase vr_native_bridge_showcase_test: {passed} passed, {skipped} skipped, {failed} failed")
-          if failed: sys.exit(1)
+          if failed or passed == 0: sys.exit(1)
           PY
+          [[ "$test_rc" == 0 ]]
+          rm -f "$log"
 
       - name: Run JS SDK native_bridge suite
         working-directory: pocket-source/sdk
