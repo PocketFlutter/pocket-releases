@@ -295,7 +295,15 @@ jobs:
             flutter pub get
             flutter build apk --config-only --debug
             cd android
-            ./gradlew :pocket_native_bridge:assembleDebug --no-daemon
+            for attempt in 1 2 3; do
+              if ./gradlew :pocket_native_bridge:assembleDebug --no-daemon; then
+                break
+              fi
+              if [ "$attempt" -eq 3 ]; then
+                exit 1
+              fi
+              sleep 15
+            done
           )
           rm -rf "$log" "$RUNNER_TEMP/bridge_android_check"
           echo "Android :pocket_native_bridge:assembleDebug: PASS" >&3
@@ -359,14 +367,14 @@ jobs:
           bun install --frozen-lockfile --cwd sdk/.cache/pocketjs
           stage="cargo_fetch"
           cargo fetch --locked --manifest-path sdk/native/Cargo.toml
-          prefix_cflags="-O2 -ffile-prefix-map=$HOME=/pocket -ffile-prefix-map=$GITHUB_WORKSPACE=/pocket -fmacro-prefix-map=$HOME=/pocket -fmacro-prefix-map=$GITHUB_WORKSPACE=/pocket"
+          prefix_cflags="-O3 -ffile-prefix-map=$HOME=/pocket -ffile-prefix-map=$GITHUB_WORKSPACE=/pocket -fmacro-prefix-map=$HOME=/pocket -fmacro-prefix-map=$GITHUB_WORKSPACE=/pocket"
           export CFLAGS="$prefix_cflags"
           export CFLAGS_aarch64_apple_ios="$prefix_cflags"
           export CFLAGS_aarch64_apple_ios_sim="$prefix_cflags"
           export CXXFLAGS="$prefix_cflags"
           export CXXFLAGS_aarch64_apple_ios="$prefix_cflags"
           export CXXFLAGS_aarch64_apple_ios_sim="$prefix_cflags"
-          export CARGO_PROFILE_RELEASE_OPT_LEVEL=2
+          export CARGO_PROFILE_RELEASE_OPT_LEVEL=3
           export CARGO_PROFILE_RELEASE_LTO=false
           export RUSTFLAGS="-C embed-bitcode=no --remap-path-prefix=$HOME=/pocket --remap-path-prefix=$GITHUB_WORKSPACE=/pocket"
           stage="build_ios_xcframework"
