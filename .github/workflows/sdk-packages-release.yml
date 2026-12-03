@@ -302,10 +302,8 @@ jobs:
             verify_consumer registry-consumer "npm:$package"
           fi
           rm -f "$log_file"
-          printf 'Remote Log package %s is %s
-' "$package" "$status" >&3
-          printf -- '- **Remote Log package (`%s`)**: %s
-' "$package" "$status" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Remote Log package %s is %s\n' "$package" "$status" >&3
+          printf -- '- **Remote Log package (`%s`)**: %s\n' "$package" "$status" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Remove private source checkout
         if: always()
