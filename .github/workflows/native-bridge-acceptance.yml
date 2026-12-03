@@ -421,8 +421,11 @@ jobs:
             flutter test --no-pub --timeout 120s --reporter expanded integration_test/vr_native_bridge_simulator_test.dart -d "$sim_udid" 2>&1 \
             | sed -E "s|$GITHUB_WORKSPACE|<ws>|g; s|$HOME|<home>|g" >&3 || test_status=$?
           echo "Stage: vr_native_bridge_simulator_test exited $test_status" >&3
-          [[ "$test_status" == 0 ]]
           rm -f "$log" /tmp/ios-sim-test.jsonl
+          if [[ "$test_status" != 0 ]]; then
+            echo "::error::iOS Simulator vr_native_bridge_simulator_test failed (exit=$test_status)" >&3
+            exit "$test_status"
+          fi
 
       - name: Record summary
         if: always()
