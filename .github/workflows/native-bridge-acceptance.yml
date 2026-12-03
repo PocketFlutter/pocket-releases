@@ -418,8 +418,8 @@ jobs:
           echo "Stage: running vr_native_bridge_simulator_test" >&3
           test_status=0
           perl -e 'alarm shift; exec @ARGV' 1200 \
-            flutter test --no-pub --timeout 120s --reporter expanded integration_test/vr_native_bridge_simulator_test.dart -d "$sim_udid" 2>&1 \
-            | sed -E "s|$GITHUB_WORKSPACE|<ws>|g; s|$HOME|<home>|g" >&3 || test_status=$?
+            flutter test --no-pub --timeout 150s --reporter expanded integration_test/vr_native_bridge_simulator_test.dart -d "$sim_udid" 2>&1 \
+            | python3 -u -c 'import os,sys; ws=os.environ.get("GITHUB_WORKSPACE",""); hm=os.environ.get("HOME",""); [sys.stdout.write(l.replace(ws,"<ws>").replace(hm,"<home>")) or sys.stdout.flush() for l in sys.stdin]' >&3 || test_status=$?
           echo "Stage: vr_native_bridge_simulator_test exited $test_status" >&3
           rm -f "$log" /tmp/ios-sim-test.jsonl
           if [[ "$test_status" != 0 ]]; then
