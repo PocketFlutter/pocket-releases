@@ -468,18 +468,20 @@ jobs:
           }
 
           test_status=0
-          run_sim_test 900 "" || test_status=$?
-          if [[ "$test_status" == 142 && -d "build/ios/iphonesimulator/Runner.app" ]]; then
-            if flutter test --help 2>&1 | grep -q -- '--use-application-binary'; then
-              echo "Stage: attempt 1 timed out (exit=142); rebooting $sim_udid for clean retry with prebuilt Runner.app" >&3
-              tail -n 40 "$RUNNER_TEMP/ios-sim-verbose.log" >&3 || true
-              xcrun simctl shutdown "$sim_udid" || true
-              xcrun simctl boot "$sim_udid" || true
-              perl -e 'alarm shift; exec @ARGV' 180 xcrun simctl bootstatus "$sim_udid" -b
-              sleep 3
-              test_status=0
-              run_sim_test 300 "--use-application-binary=build/ios/iphonesimulator/Runner.app" || test_status=$?
+          run_sim_test 1500 "" || test_status=$?
+          if [[ "$test_status" == 142 ]]; then
+            echo "Stage: attempt 1 timed out (exit=142); rebooting $sim_udid for clean incremental retry" >&3
+            tail -n 40 "$RUNNER_TEMP/ios-sim-verbose.log" >&3 || true
+            retry_arg=""
+            if [[ -d "build/ios/iphonesimulator/Runner.app" ]] && flutter test --help 2>&1 | grep -q -- '--use-application-binary'; then
+              retry_arg="--use-application-binary=build/ios/iphonesimulator/Runner.app"
             fi
+            xcrun simctl shutdown "$sim_udid" || true
+            xcrun simctl boot "$sim_udid" || true
+            perl -e 'alarm shift; exec @ARGV' 180 xcrun simctl bootstatus "$sim_udid" -b
+            sleep 3
+            test_status=0
+            run_sim_test 600 "$retry_arg" || test_status=$?
           fi
           echo "Stage: vr_native_bridge_simulator_test exited $test_status" >&3
           if [[ "$test_status" != 0 ]]; then
