@@ -1,0 +1,246 @@
+name: Pocket Remote Log Package Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact PocketFlutter/Pocket commit on main
+        required: true
+        type: string
+      publish_release:
+        description: Publish the standalone GitHub Release (remote-log-v<version>)
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pocket-remote-log-release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build-and-verify:
+    name: build-and-verify
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    environment: pocket-source-ci
+    outputs:
+      source_sha: ${{ steps.inputs.outputs.sha }}
+      version: ${{ steps.metadata.outputs.version }}
+      tag: ${{ steps.metadata.outputs.tag }}
+    steps:
+      - name: Validate source commit input
+        id: inputs
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          SOURCE_KEY_AVAILABLE: ${{ secrets.POCKET_SOURCE_SSH_KEY != '' }}
+        run: |
+          [[ "$SOURCE_KEY_AVAILABLE" == true ]] || { echo "::error::Missing POCKET_SOURCE_SSH_KEY"; exit 1; }
+          [[ "$SOURCE_SHA" =~ ^[0-9a-fA-F]{40}$ ]] ||
+            { echo "::error::Expected a full 40-character source SHA"; exit 1; }
+          printf 'sha=%s\n' "${SOURCE_SHA,,}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          repository: PocketFlutter/Pocket
+          ref: ${{ steps.inputs.outputs.sha }}
+          path: pocket-source
+          ssh-key: ${{ secrets.POCKET_SOURCE_SSH_KEY }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Verify ancestry on PocketFlutter/Pocket main
+        working-directory: pocket-source
+        env:
+          SOURCE_SHA: ${{ steps.inputs.outputs.sha }}
+        run: |
+          if [[ "$(git rev-parse --verify HEAD 2>/dev/null)" != "$SOURCE_SHA" ]] ||
+             ! git merge-base --is-ancestor "$SOURCE_SHA" refs/remotes/origin/main >/dev/null 2>&1; then
+            echo "::error::Source SHA must match checkout HEAD and belong to PocketFlutter/Pocket main"
+            exit 1
+          fi
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version-file: pocket-source/.fvmrc
+          cache: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.9
+
+      - name: Resolve version and validate release tag availability
+        id: metadata
+        working-directory: pocket-source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+        run: |
+          version="$(node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            import { SDK_VERSION } from "./sdk/scripts/prebuilt_tools.mjs";
+            const version = JSON.parse(readFileSync("sdk/package.json", "utf8")).version;
+            if (!/^\d+\.\d+\.\d+$/.test(version) || version !== SDK_VERSION) {
+              throw new Error(`SDK version mismatch: ${version} vs ${SDK_VERSION}`);
+            }
+            process.stdout.write(version);
+          ')"
+          tag="remote-log-v$version"
+          if [[ "$PUBLISH_RELEASE" == true ]]; then
+            matching_refs="$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq '.[].ref')"
+            if grep -Fxq "refs/tags/$tag" <<<"$matching_refs" || gh release view "$tag" >/dev/null 2>&1; then
+              echo "::error::Tag or release $tag already exists"
+              exit 1
+            fi
+          fi
+          printf 'version=%s\ntag=%s\n' "$version" "$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Run Dart analysis & tests (pocket_system & pocket_remote_log)
+        working-directory: pocket-source/sdk
+        run: |
+          exec 3>&1
+          log_file="$RUNNER_TEMP/remote-log-dart.log"
+          trap 'rc=$?; if [[ $rc -ne 0 && -f "$log_file" ]]; then tail -n 80 "$log_file" >&3 || true; fi; rm -f "$log_file"; echo "::error::Dart analysis & tests failed" >&3' ERR
+          exec >"$log_file" 2>&1
+          unset GITHUB_ACTIONS
+          (cd packages/pocket_system && flutter pub get --enforce-lockfile && flutter test --no-pub test/pocket_host_config_test.dart)
+          (cd packages/pocket_remote_log && flutter pub get && flutter analyze --no-fatal-infos lib test && flutter test)
+          rm -f "$log_file"
+          echo "PASS: pocket_system host config & pocket_remote_log Dart tests" >&3
+
+      - name: Run JS, Studio E2E & exporter tests
+        working-directory: pocket-source/sdk
+        run: |
+          exec 3>&1
+          log_file="$RUNNER_TEMP/remote-log-js.log"
+          trap 'rc=$?; if [[ $rc -ne 0 && -f "$log_file" ]]; then tail -n 80 "$log_file" >&3 || true; fi; rm -f "$log_file"; echo "::error::JS / Studio E2E & exporter tests failed" >&3' ERR
+          exec >"$log_file" 2>&1
+          unset GITHUB_ACTIONS
+          bun test packages/pocket_remote_log/test/remote_log.test.ts editor/test/remote_log.test.ts scripts/tests/export_remote_log_package.test.ts
+          rm -f "$log_file"
+          echo "PASS: @pocket/remote_log, Studio E2E & exporter tests" >&3
+
+      - name: Export and verify standalone pocket-remote-log release archive
+        env:
+          SDK_VERSION: ${{ steps.metadata.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          pkg_name="pocket-remote-log-${SDK_VERSION}"
+          bun pocket-source/sdk/scripts/export_remote_log_package.ts \
+            --repo-root pocket-source \
+            --out "release/${pkg_name}" \
+            --version "${SDK_VERSION}"
+
+          cp "release/${pkg_name}/manifest.json" "release/manifest.json"
+          tar -C release -czf "release/${pkg_name}.tar.gz" "${pkg_name}"
+          (cd release && zip -rq "${pkg_name}.zip" "${pkg_name}")
+          rm -rf "release/${pkg_name}"
+
+          (
+            cd release
+            sha256sum "${pkg_name}.tar.gz" > "${pkg_name}.tar.gz.sha256"
+            sha256sum "${pkg_name}.zip" > "${pkg_name}.zip.sha256"
+            sha256sum "${pkg_name}.tar.gz" "${pkg_name}.zip" manifest.json > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+
+          verify_dir="$RUNNER_TEMP/verify-remote-log"
+          rm -rf "$verify_dir"
+          mkdir -p "$verify_dir"
+          tar -xzf "release/${pkg_name}.tar.gz" -C "$verify_dir"
+          root="$verify_dir/${pkg_name}"
+          test -s "$root/WIKI.md"
+          test -s "$root/README.md"
+          test -s "$root/manifest.json"
+          test -s "$root/flutter/pocket_remote_log/pubspec.yaml"
+          test -s "$root/js/pocket_remote_log/package.json"
+          rm -rf "$verify_dir"
+
+      - name: Remove private source checkout
+        if: always()
+        run: rm -rf pocket-source
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pocket-remote-log-release
+          path: release/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish Remote Log GitHub Release
+    needs:
+      - build-and-verify
+    if: github.ref == 'refs/heads/main' && inputs.publish_release == true
+    runs-on: ubuntu-24.04
+    environment: pocket-source-ci
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SDK_VERSION: ${{ needs.build-and-verify.outputs.version }}
+      RELEASE_TAG: ${{ needs.build-and-verify.outputs.tag }}
+      SOURCE_SHA: ${{ needs.build-and-verify.outputs.source_sha }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: pocket-remote-log-release
+          path: release
+
+      - name: Publish GitHub Release (${{ needs.build-and-verify.outputs.tag }})
+        run: |
+          set -euo pipefail
+          cd release
+          matching_refs="$(gh api "repos/$GH_REPO/git/matching-refs/tags/$RELEASE_TAG" --jq '.[].ref')"
+          if grep -Fxq "refs/tags/$RELEASE_TAG" <<<"$matching_refs" || gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "::error::Tag or release $RELEASE_TAG already exists"
+            exit 1
+          fi
+          sha256sum -c SHA256SUMS
+          tgz="pocket-remote-log-${SDK_VERSION}.tar.gz"
+          zipf="pocket-remote-log-${SDK_VERSION}.zip"
+
+          cat > "$RUNNER_TEMP/remote-log-notes.md" <<EOF
+          # Pocket Remote Log ${SDK_VERSION}
+
+          Standalone **LAN Remote Debug Logging** package (\`pocket_remote_log\` for Flutter/Dart + \`@pocket/remote_log\` for Guest JS/TS), built from verified commit \`${SOURCE_SHA}\`.
+
+          > 完整中文使用文档与接入指南请见压缩包内置 \`WIKI.md\` 或在线 Wiki：[局域网远程日志调试指南](https://github.com/PocketFlutter/pocket-releases/wiki/LAN-Remote-Log)
+
+          ## 下载资产（Standalone Archives）
+
+          - \`${tgz}\` / \`${zipf}\` — 独立完整开发包，内含：
+            - \`WIKI.md\` / \`README.md\` / \`docs/REMOTE_LOG_PACKAGE.md\`
+            - \`flutter/pocket_remote_log/\` — Flutter 宿主侧独立包（\`PocketRemoteLogClient\`、\`PocketRemoteLogSink\`、\`PocketRemoteLogPlugin\`、\`isPrivateLanHost\`）
+            - \`js/pocket_remote_log/\` — Guest JS/TS 零依赖独立包（\`installConsoleHook\`、\`createRemoteLogger\`、\`safeFormatLogArgs\`）
+            - \`manifest.json\` — 版本与 SHA-256 校验清单
+          - \`SHA256SUMS\` — 发行包校验摘要
+
+          ## 快速开始
+
+          1. 解压后查看根目录 \`WIKI.md\`（或访问 [LAN Remote Log Wiki](https://github.com/PocketFlutter/pocket-releases/wiki/LAN-Remote-Log)）。
+          2. Studio 局域网部署模式会自动向 \`host.json\` 写入 \`debug.logCallbackUrl\` 与会话 \`logToken\`，并在 Studio UI 提供开关、自定义回调 URL 覆写与 SSE 实时日志面板。
+          3. 构建与校验记录：[Action ${GITHUB_RUN_ID}](https://github.com/${GH_REPO}/actions/runs/${GITHUB_RUN_ID})
+          EOF
+
+          sed -i 's/^          //' "$RUNNER_TEMP/remote-log-notes.md"
+          gh release create "$RELEASE_TAG" ./* \
+            --target "$GITHUB_SHA" \
+            --title "Pocket Remote Log ${SDK_VERSION}" \
+            --notes-file "$RUNNER_TEMP/remote-log-notes.md" \
+            --latest=false
+          rm -f "$RUNNER_TEMP/remote-log-notes.md"
