@@ -150,44 +150,17 @@ jobs:
           flutter pub get
           flutter analyze --no-fatal-infos lib test
           test_rc=0
-          flutter test --no-pub --concurrency=1 --timeout 20s --reporter json > /tmp/bridge-dart-test.jsonl 2>>"$log" || test_rc=$?
-          python3 - /tmp/bridge-dart-test.jsonl >&3 <<'PY'
-          import json, re, sys
-          tests = {}
-          done = set()
-          errors = []
-          passed = failed = skipped = 0
-          for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
-              try:
-                  ev = json.loads(line)
-              except Exception:
-                  continue
-              t = ev.get("type")
-              if t == "testStart":
-                  info = ev.get("test", {})
-                  tests[info.get("id")] = info.get("name", "")
-              elif t == "error":
-                  tid = ev.get("testID")
-                  msg = re.sub(r"/[^\s:]+/pocket-source/", "<ws>/", str(ev.get("error", "")))
-                  errors.append((tests.get(tid, f"id={tid}"), msg[:400]))
-              elif t == "testDone" and not ev.get("hidden", False):
-                  tid = ev.get("testID")
-                  done.add(tid)
-                  if ev.get("skipped"):
-                      skipped += 1
-                  elif ev.get("result") == "success":
-                      passed += 1
-                  else:
-                      failed += 1
-          incomplete = [name for tid, name in tests.items() if tid not in done and name and not name.startswith("loading ")]
-          print(f"pocket_native_bridge Dart tests: {passed} passed, {skipped} skipped, {failed} failed")
-          for name, msg in errors[:5]:
-              print(f"ERROR [{name}]: {msg}")
-          for name in incomplete[:5]:
-              print(f"INCOMPLETE: {name}")
-          if failed or errors or incomplete or passed == 0:
-              sys.exit(1)
-          PY
+          for f in test/*_test.dart; do
+            echo "=== Running $f ===" >&3
+            file_rc=0
+            timeout 45s flutter test --no-pub --timeout 20s --reporter expanded "$f" 2>&1 \
+              | sed -E "s|$GITHUB_WORKSPACE|<ws>|g; s|$HOME|<home>|g" >&3 || file_rc=$?
+            if [[ "$file_rc" != 0 ]]; then
+              echo "::error::Failed or timed out (rc=$file_rc) in $f" >&3
+              test_rc=$file_rc
+              break
+            fi
+          done
           [[ "$test_rc" == 0 ]]
           rm -f "$log"
 
@@ -441,9 +414,12 @@ jobs:
 
           stage="flutter_integration_test"
           test_status=0
-          flutter test --reporter json integration_test/vr_native_bridge_simulator_test.dart -d "$sim_udid" > /tmp/ios-sim-test.jsonl 2>>"$log" || test_status=$?
+          perl -e 'alarm shift; exec @ARGV' 900 \
+            flutter test --reporter json integration_test/vr_native_bridge_simulator_test.dart -d "$sim_udid" > /tmp/ios-sim-test.jsonl 2>>"$log" || test_status=$?
           python3 - /tmp/ios-sim-test.jsonl >&3 <<'PY'
           import json, sys
+          tests = {}
+          done = set()
           passed = failed = skipped = 0
           failures = []
           for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
@@ -451,21 +427,29 @@ jobs:
                   ev = json.loads(line)
               except Exception:
                   continue
-              if ev.get("type") == "error":
+              t = ev.get("type")
+              if t == "testStart":
+                  info = ev.get("test", {})
+                  tests[info.get("id")] = info.get("name", "")
+              elif t == "error":
                   failures.append(ev.get("error", ""))
-              elif ev.get("type") == "print":
+              elif t == "print":
                   msg = ev.get("message", "")
                   if msg:
                       print("SIM LOG:", msg[:300])
-              elif ev.get("type") == "testDone" and not ev.get("hidden", False):
+              elif t == "testDone" and not ev.get("hidden", False):
+                  done.add(ev.get("testID"))
                   if ev.get("skipped"): skipped += 1
                   elif ev.get("result") == "success": passed += 1
                   else: failed += 1
+          incomplete = [name for tid, name in tests.items() if tid not in done and name and not name.startswith("loading ")]
           print(f"iOS Simulator acceptance tests: {passed} passed, {skipped} skipped, {failed} failed")
           if failures:
               for f in failures[:5]:
                   print("FAILURE:", f[:500])
-          if failed or passed == 0:
+          for name in incomplete[:5]:
+              print(f"INCOMPLETE: {name}")
+          if failed or passed == 0 or incomplete:
               sys.exit(1)
           PY
           [[ "$test_status" == 0 ]]
