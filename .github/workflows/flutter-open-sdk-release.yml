@@ -440,6 +440,8 @@ jobs:
               path: $exported_root/sdk/packages/pocket_permissions
             pocket_platform:
               path: $exported_root/sdk/packages/pocket_platform
+            pocket_native_bridge:
+              path: $exported_root/sdk/packages/pocket_native_bridge
             pocket_hardware_core:
               path: $exported_root/sdk/packages/pocket_hardware_core
             pocket_hardware:
@@ -466,6 +468,7 @@ jobs:
           import 'package:pocket_archive/pocket_archive.dart';
           import 'package:pocket_hardware/pocket_hardware.dart';
           import 'package:pocket_platform/pocket_platform.dart';
+          import 'package:pocket_native_bridge/pocket_native_bridge.dart';
           import 'package:pocket_sdk/pocket_sdk.dart';
 
           void main() {
@@ -474,7 +477,7 @@ jobs:
               MaterialApp(
                 home: Scaffold(
                   body: Text(
-                    '${config.appId}:$PocketNativeArchive:$HardwarePlugin:$PocketPlatformPlugin',
+                    '${config.appId}:$PocketNativeArchive:$HardwarePlugin:$PocketPlatformPlugin:$PocketNativeBridgePlugin',
                   ),
                 ),
               ),
