@@ -118,14 +118,16 @@ jobs:
           SOURCE_SHA: ${{ steps.inputs.outputs.sha }}
         run: |
           exec 3>&1
-          trap 'echo "::error::Run release_sdk_packages ($MODE) failed" >&3' ERR
-          exec >/dev/null 2>&1
+          log_file="$RUNNER_TEMP/release-sdk-packages.log"
+          trap 'rc=$?; if [[ $rc -ne 0 && -f "$log_file" ]]; then sed -E "s|$GITHUB_WORKSPACE|<ws>|g; s|gh[pou]_[A-Za-z0-9_]+|<redacted>|g" "$log_file" | tail -n 80 >&3 || true; fi; rm -f "$log_file"; echo "::error::Run release_sdk_packages ($MODE) failed" >&3' ERR
+          exec >"$log_file" 2>&1
           unset GITHUB_ACTIONS
           if [[ "$MODE" == "publish" ]]; then
             node sdk/scripts/release_sdk_packages.mjs --publish
           else
             node sdk/scripts/release_sdk_packages.mjs
           fi
+          rm -f "$log_file"
           printf 'SDK packages (%s) verified for %s\n' "$MODE" "$SOURCE_SHA" >&3
           printf -- '- **SDK packages (`all`, `%s`)**: passed on `%s`\n' "$MODE" "$SOURCE_SHA" >> "$GITHUB_STEP_SUMMARY"
 
