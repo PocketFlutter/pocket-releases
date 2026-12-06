@@ -11,6 +11,10 @@ on:
         description: Publish GitHub Release and mirror snapshot to PocketFlutter/pocket-open-sdk
         default: false
         type: boolean
+      include_ohos:
+        description: Include HarmonyOS NEXT (ohos-arm64-v8a) native runtime and OHOS plugin files in exported Open-SDK
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -309,9 +313,87 @@ jobs:
         if: always()
         run: rm -rf pocket-source
 
+  build-ohos:
+    name: build-ohos-arm64
+    needs: validate-source
+    if: inputs.include_ohos == true
+    runs-on: ubuntu-24.04
+    environment: pocket-source-ci
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: PocketFlutter/Pocket
+          ref: ${{ needs.validate-source.outputs.source_sha }}
+          path: pocket-source
+          ssh-key: ${{ secrets.POCKET_SOURCE_SSH_KEY }}
+          persist-credentials: false
+
+      - name: Verify source checkout SHA
+        working-directory: pocket-source
+        env:
+          SOURCE_SHA: ${{ needs.validate-source.outputs.source_sha }}
+        run: |
+          if [[ "$(git rev-parse --verify HEAD 2>/dev/null)" != "$SOURCE_SHA" ]]; then
+            echo "::error::Source checkout does not match verified SHA"
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.1
+          targets: aarch64-unknown-linux-ohos
+
+      - name: Restore cached OpenHarmony Public NDK API 12
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ohos-ndk-12
+          key: ohos-public-ndk-linux-x64-api12-5.0.0.71
+
+      - name: Build and verify OHOS arm64-v8a runtime library
+        working-directory: pocket-source
+        run: |
+          exec 3>&1
+          log_file="$RUNNER_TEMP/ohos-release-build.log"
+          trap 'echo "::error::OHOS Open-SDK native build failed" >&3; if [[ -f "$log_file" ]]; then sed -E "s|$GITHUB_WORKSPACE|<ws>|g; s|$HOME|<home>|g; s|PocketFlutter/Pocket|<private-repo>|g" "$log_file" | tail -n 20 >&3 || true; fi; rm -f "$log_file"' ERR
+          exec >"$log_file" 2>&1
+          sudo apt-get update
+          sudo apt-get install -y binutils clang libclang-dev llvm llvm-dev patch unzip curl
+          ndk_root="${{ runner.temp }}/ohos-ndk-12/native"
+          if [[ ! -x "$ndk_root/llvm/bin/clang" ]]; then
+            mkdir -p "${{ runner.temp }}/ohos-ndk-12"
+            archive="$RUNNER_TEMP/ohos-sdk-public.tar.gz"
+            curl -fSL "https://repo.huaweicloud.com/openharmony/os/5.0.0-Release/ohos-sdk-windows_linux-public.tar.gz" -o "$archive"
+            tar -xzf "$archive" -C "${{ runner.temp }}/ohos-ndk-12" linux/native-linux-x64-*.zip
+            native_zip=$(find "${{ runner.temp }}/ohos-ndk-12/linux" -name 'native-linux-x64-*.zip' | head -n 1)
+            test -n "$native_zip"
+            unzip -q -o "$native_zip" -d "${{ runner.temp }}/ohos-ndk-12"
+            rm -rf "$archive" "${{ runner.temp }}/ohos-ndk-12/linux"
+          fi
+          export POCKET_OHOS_NDK="$ndk_root"
+          export OHOS_NDK_HOME="$ndk_root"
+          python3 sdk/scripts/prepare_upstream.py
+          cargo fetch --locked --manifest-path sdk/native/Cargo.toml
+          bash sdk/scripts/build_native.sh ohos
+          so_path="sdk/packages/pocket_flutter/ohos/libs/arm64-v8a/libpocket_flutter.so"
+          test -s "$so_path"
+          rm -f "$log_file"
+          printf 'Built and verified OHOS arm64-v8a libpocket_flutter.so\n' >&3
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pocket-flutter-ohos-arm64
+          path: pocket-source/sdk/packages/pocket_flutter/ohos/libs/arm64-v8a/libpocket_flutter.so
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Remove private source checkout
+        if: always()
+        run: rm -rf pocket-source
+
   export-and-verify:
     name: export-and-verify
-    needs: [validate-source, build-android, build-apple]
+    needs: [validate-source, build-android, build-apple, build-ohos]
+    if: ${{ always() && needs.validate-source.result == 'success' && needs.build-android.result == 'success' && needs.build-apple.result == 'success' && (inputs.include_ohos != true || needs.build-ohos.result == 'success') }}
     runs-on: ubuntu-24.04
     environment: pocket-source-ci
     steps:
@@ -343,6 +425,12 @@ jobs:
           name: pocket-flutter-apple
           path: native-artifacts/apple
 
+      - uses: actions/download-artifact@v8
+        if: inputs.include_ohos == true
+        with:
+          name: pocket-flutter-ohos-arm64
+          path: native-artifacts/ohos
+
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.3.9
@@ -364,11 +452,18 @@ jobs:
           fi
           android_so="$GITHUB_WORKSPACE/native-artifacts/android/libpocket_flutter.so"
           test -n "$ios_xcfw" && test -n "$mac_lib" && test -s "$android_so"
+          ohos_flags=(--exclude-ohos)
+          if [[ "${{ inputs.include_ohos }}" == "true" ]]; then
+            ohos_so="$GITHUB_WORKSPACE/native-artifacts/ohos/libpocket_flutter.so"
+            test -s "$ohos_so"
+            ohos_flags=(--ohos-lib="$ohos_so")
+          fi
           bun pocket-source/sdk/scripts/export_flutter_sdk.ts \
             --out="$stage_dir" \
             --android-lib="$android_so" \
             --ios-xcframework="$ios_xcfw" \
-            --macos-lib="$mac_lib"
+            --macos-lib="$mac_lib" \
+            "${ohos_flags[@]}"
           archive_name="pocket-flutter-open-sdk-${SDK_VERSION}.tar.gz"
           tar -C "$GITHUB_WORKSPACE/flutter-open-sdk-stage" -czf "$release_dir/$archive_name" "pocket-flutter-open-sdk-$SDK_VERSION"
           (

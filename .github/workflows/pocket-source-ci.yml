@@ -33,6 +33,14 @@ on:
         description: Run optional Rust, JS, and Flutter vector/SVG benchmark lanes
         default: false
         type: boolean
+      run_ohos_build:
+        description: Run optional HarmonyOS NEXT (aarch64-unknown-linux-ohos) NDK build and ELF/Open-SDK gates
+        default: false
+        type: boolean
+      build_ohos_hap:
+        description: Also build demo/ohos .hap inside ohos-native-build (requires run_ohos_build=true)
+        default: false
+        type: boolean
       isolate_source_queue:
         description: Give the pinned source SHA its own concurrency queue
         default: false
@@ -2068,6 +2076,127 @@ jobs:
 
       - *cleanup_source
 
+  ohos-native-build:
+    name: ohos-native-build
+    needs: verify-source
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !inputs.run_draw_list_benchmark && !inputs.run_layout_benchmark && !inputs.run_visual_regression && inputs.run_ohos_build == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    environment: pocket-source-ci
+    steps:
+      - *validate_source_inputs
+
+      - *checkout_source
+
+      - *verify_pinned_checkout
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.9
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.1
+          targets: aarch64-unknown-linux-ohos
+
+      - name: Restore cached OpenHarmony Public NDK API 12
+        id: ohos-ndk-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ohos-ndk-12
+          key: ohos-public-ndk-linux-x64-api12-5.0.0.71
+
+      - name: Install host tools and provision OpenHarmony NDK API 12
+        working-directory: ${{ github.workspace }}/pocket-source
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binutils clang libclang-dev llvm llvm-dev patch unzip jq curl
+          ndk_root="${{ runner.temp }}/ohos-ndk-12/native"
+          if [[ ! -x "$ndk_root/llvm/bin/clang" ]]; then
+            mkdir -p "${{ runner.temp }}/ohos-ndk-12"
+            archive="$RUNNER_TEMP/ohos-sdk-public.tar.gz"
+            curl -fSL "https://repo.huaweicloud.com/openharmony/os/5.0.0-Release/ohos-sdk-windows_linux-public.tar.gz" -o "$archive"
+            tar -xzf "$archive" -C "${{ runner.temp }}/ohos-ndk-12" linux/native-linux-x64-*.zip
+            native_zip=$(find "${{ runner.temp }}/ohos-ndk-12/linux" -name 'native-linux-x64-*.zip' | head -n 1)
+            test -n "$native_zip"
+            unzip -q -o "$native_zip" -d "${{ runner.temp }}/ohos-ndk-12"
+            rm -rf "$archive" "${{ runner.temp }}/ohos-ndk-12/linux"
+          fi
+          test -x "$ndk_root/llvm/bin/clang"
+          test -x "$ndk_root/llvm/bin/llvm-ar"
+          test -x "$ndk_root/llvm/bin/llvm-strip"
+          test -d "$ndk_root/sysroot"
+          echo "POCKET_OHOS_NDK=$ndk_root" >> "$GITHUB_ENV"
+          echo "OHOS_NDK_HOME=$ndk_root" >> "$GITHUB_ENV"
+
+      - name: Build and verify OHOS libpocket_flutter.so (ELF/52-symbol/DT_NEEDED gates)
+        working-directory: ${{ github.workspace }}/pocket-source
+        run: |
+          exec 3>&1
+          log_file="$RUNNER_TEMP/ohos-build.log"
+          trap 'echo "::error::ohos-native-build failed" >&3; if [[ -f "$log_file" ]]; then sed -E "s|$GITHUB_WORKSPACE|<ws>|g; s|$HOME|<home>|g; s|PocketFlutter/Pocket|<private-repo>|g" "$log_file" | tail -n 30 >&3 || true; fi; rm -f "$log_file"' ERR
+          exec >"$log_file" 2>&1
+          python3 sdk/scripts/prepare_upstream.py
+          bun install --frozen-lockfile --cwd sdk/.cache/pocketjs
+          npm --prefix sdk install --ignore-scripts --legacy-peer-deps --no-audit --no-fund
+          cargo fetch --locked --manifest-path sdk/native/Cargo.toml
+          bash sdk/scripts/build_native.sh ohos
+          so_path="sdk/packages/pocket_flutter/ohos/libs/arm64-v8a/libpocket_flutter.so"
+          test -s "$so_path"
+          python3 - <<'PY'
+          import os, re, subprocess, sys
+          from pathlib import Path
+
+          ndk = Path(os.environ["POCKET_OHOS_NDK"])
+          readelf = str(ndk / "llvm/bin/llvm-readelf") if (ndk / "llvm/bin/llvm-readelf").is_file() else "readelf"
+          nm = str(ndk / "llvm/bin/llvm-nm") if (ndk / "llvm/bin/llvm-nm").is_file() else "nm"
+          so_path = Path("sdk/packages/pocket_flutter/ohos/libs/arm64-v8a/libpocket_flutter.so")
+          lds_path = Path("sdk/native/exported_symbols_gnu.lds")
+
+          header = subprocess.check_output([readelf, "-h", str(so_path)], text=True)
+          assert "ELF64" in header and "AArch64" in header and "DYN" in header, header
+
+          segments = subprocess.check_output([readelf, "-lW", str(so_path)], text=True)
+          load_aligns = [int(line.strip().split()[-1], 16) for line in segments.splitlines() if line.strip().startswith("LOAD")]
+          assert load_aligns and all(a >= 0x4000 for a in load_aligns), segments
+
+          expected = set(re.findall(r"^\s*(pocket_[A-Za-z0-9_]+);", lds_path.read_text(encoding="utf-8"), re.M))
+          assert len(expected) == 52, f"Expected 52 symbols, got {len(expected)}"
+          nm_lines = subprocess.check_output([nm, "-D", "--defined-only", str(so_path)], text=True).splitlines()
+          bookkeeping = {"__bss_start", "_edata", "_end", "_fini", "_init"}
+          actual = {
+              parts[-1].split("@")[0]
+              for line in nm_lines
+              if len(parts := line.split()) >= 3 and parts[-1].split("@")[0] not in bookkeeping
+          }
+          missing, unexpected = sorted(expected - actual), sorted(actual - expected)
+          if missing or unexpected:
+              sys.exit(f"C-ABI symbol mismatch: missing={missing}, unexpected={unexpected}")
+
+          dynamic = subprocess.check_output([readelf, "-d", str(so_path)], text=True)
+          needed = re.findall(r"\(NEEDED\)\s+Shared library:\s+\[([^\]]+)\]", dynamic)
+          allowed = {"libc.so", "libm.so", "libdl.so", "libhilog_ndk.z.so", "libace_napi.z.so", "libunwind.so", "ld-musl-aarch64.so.1"}
+          forbidden_tokens = ("libstdc++", "glibc", "ld-linux", "libc.so.6", "libgcc_s.so.1")
+          disallowed = [lib for lib in needed if lib not in allowed or any(tok in lib for tok in forbidden_tokens)]
+          if disallowed or re.search(r"\((?:RPATH|RUNPATH)\)", dynamic):
+              sys.exit(f"Invalid DT_NEEDED/RPATH: disallowed={disallowed}, needed={needed}")
+          print(f"PASS: {so_path} ({so_path.stat().st_size}B), align>={hex(min(load_aligns))}, 52/52 symbols, DT_NEEDED={needed}")
+          PY
+          (cd sdk && bun test scripts/tests/export_flutter_sdk.test.ts)
+          rm -f "$log_file"
+          echo "PASS: ohos-native-build NDK + ELF/52-symbol gates" >&3
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pocket-ohos-arm64-v8a
+          path: pocket-source/sdk/packages/pocket_flutter/ohos/libs/arm64-v8a/libpocket_flutter.so
+          if-no-files-found: error
+          retention-days: 3
+
+      - *write_safe_summary
+
+      - *cleanup_source
+
   report-source-status:
     name: report-source-status
     if: ${{ always() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
@@ -2084,6 +2213,7 @@ jobs:
       - flutter-vector-bench
       - retained-draw-list-acceptance
       - layout-and-mmap-benchmark
+      - ohos-native-build
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     environment: pocket-source-ci
@@ -2099,6 +2229,7 @@ jobs:
           SOURCE_MODE: ${{ needs.verify-source.outputs.source_mode }}
           STATUS_CONTEXT: ${{ needs.verify-source.outputs.status_context }}
           RUN_VECTOR_BENCHMARKS: ${{ inputs.run_vector_benchmarks }}
+          RUN_OHOS_BUILD: ${{ inputs.run_ohos_build }}
           REQUIRE_STATUS_REPORT: ${{ inputs.require_status_report }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           RES_ARCH_RUST: ${{ needs.architecture-and-rust.result }}
@@ -2112,6 +2243,7 @@ jobs:
           RES_VEC_FLUTTER: ${{ needs.flutter-vector-bench.result }}
           RES_DRAW_LIST: ${{ needs.retained-draw-list-acceptance.result }}
           RES_LAYOUT_BENCH: ${{ needs.layout-and-mmap-benchmark.result }}
+          RES_OHOS_BUILD: ${{ needs.ohos-native-build.result }}
         run: |
           if [[ "$VERIFY_RESULT" != "success" || ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             {
@@ -2150,6 +2282,9 @@ jobs:
                 "flutter-sdk-and-demo:$RES_FLUTTER_DEMO"
                 "visual-regression:$RES_VISUAL"
               )
+              if [[ "$RUN_OHOS_BUILD" == true ]]; then
+                required_lanes+=("ohos-native-build:$RES_OHOS_BUILD")
+              fi
               ;;
           esac
 
@@ -2227,6 +2362,7 @@ jobs:
             "flutter-vector-bench:$RES_VEC_FLUTTER"
             "retained-draw-list-acceptance:$RES_DRAW_LIST"
             "layout-and-mmap-benchmark:$RES_LAYOUT_BENCH"
+            "ohos-native-build:$RES_OHOS_BUILD"
           )
 
           {
