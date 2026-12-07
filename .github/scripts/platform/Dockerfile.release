@@ -2,8 +2,8 @@
 # Built once from verified canonical pocket-platform SHA and promoted by digest.
 FROM scratch
 
-COPY ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY pocket-platform /usr/local/bin/pocket-platform
+COPY --chmod=0644 ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --chmod=0755 pocket-platform /usr/local/bin/pocket-platform
 COPY contracts/platform /srv/pocket-platform/contracts/platform
 COPY web /srv/pocket-platform/web
 

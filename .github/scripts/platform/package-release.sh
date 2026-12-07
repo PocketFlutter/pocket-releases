@@ -56,6 +56,9 @@ run_private web-build 3m bun run build
 cp /etc/ssl/certs/ca-certificates.crt "$WORK_TMP/context/ca-certificates.crt"
 cp -R ./contracts/platform "$WORK_TMP/context/contracts/platform"
 cp -R ./dist/web "$WORK_TMP/context/web"
+chmod 0644 "$WORK_TMP/context/ca-certificates.crt"
+chmod 0755 "$WORK_TMP/context/pocket-platform"
+chmod -R a+rX "$WORK_TMP/context/contracts" "$WORK_TMP/context/web"
 cp "$SCRIPTS_DIR/Dockerfile.release" "$WORK_TMP/context/Dockerfile"
 
 BINARY_SHA256="$(sha256sum "$WORK_TMP/context/pocket-platform" | awk '{print $1}')"
