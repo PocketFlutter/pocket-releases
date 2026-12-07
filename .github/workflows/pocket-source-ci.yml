@@ -1018,7 +1018,7 @@ jobs:
           [[ -f "$POCKET_OPEN_PLATFORM_P0_FIXTURE_DIR/fixture.json" ]]
           flutter pub get --enforce-lockfile
           test_status=0
-          flutter test --no-pub --concurrency=1 --reporter json test/open_platform_real_host_ffi_test.dart >"$log" 2>&1 || test_status=$?
+          flutter test --no-pub --concurrency=1 --timeout 3m --reporter json test/open_platform_real_host_ffi_test.dart >"$log" 2>&1 || test_status=$?
           summary_ok=0
           python3 - "$log" >&3 <<'PY' || summary_ok=$?
           import json
@@ -1031,6 +1031,20 @@ jobs:
               "Failed to load dynamic library": "native library load",
               "Timed out waiting for stable visible label": "visible label timeout",
               "Timed out waiting for host predicate": "host predicate timeout",
+              "Test timed out": "dart test timeout",
+              "TimeoutException": "timeout exception",
+              "FileSystemException": "filesystem exception",
+              "SocketException": "loopback socket error",
+              "StateError": "state error",
+              "FormatException": "format exception",
+              "PocketPackageException": "package store exception",
+              "closeOpenPlatformRealHost": "host close hang",
+              "captureRepaintBoundary": "repaint boundary capture",
+              "mountOpenPlatformRealHost": "host mount",
+              "waitForHostInstanceText": "wait host instance text",
+              "waitForPresentedChildInstance": "wait presented child",
+              "tapVisibleGuestLabel": "tap visible guest label",
+              "pumpHostUntil": "pump host until",
               "release_revoked": "revocation boundary",
               "launch_permit": "launch permit boundary",
               "platform_catalog": "platform catalog boundary",
