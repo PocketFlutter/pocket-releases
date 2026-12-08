@@ -1254,7 +1254,7 @@ jobs:
               (cd "sdk/packages/$candidate" && flutter pub get && flutter analyze --no-fatal-infos lib)
             fi
           done
-          for candidate in pocket_hardware pocket_platform; do
+          for candidate in pocket_hardware pocket_platform pocket_ohos pocket_ohos_native_bridge; do
             if [[ -d "sdk/packages/$candidate/lib" ]]; then
               pkg="$candidate"
               if [[ -d "sdk/packages/$candidate/test" ]]; then
@@ -2155,7 +2155,7 @@ jobs:
           npm --prefix sdk install --ignore-scripts --legacy-peer-deps --no-audit --no-fund
           cargo fetch --locked --manifest-path sdk/native/Cargo.toml
           bash sdk/scripts/build_native.sh ohos
-          so_path="sdk/packages/pocket_flutter/ohos/libs/arm64-v8a/libpocket_flutter.so"
+          so_path="sdk/packages/pocket_ohos/ohos/libs/arm64-v8a/libpocket_flutter.so"
           test -s "$so_path"
           python3 - <<'PY'
           import os, re, subprocess, sys
@@ -2164,7 +2164,7 @@ jobs:
           ndk = Path(os.environ["POCKET_OHOS_NDK"])
           readelf = str(ndk / "llvm/bin/llvm-readelf") if (ndk / "llvm/bin/llvm-readelf").is_file() else "readelf"
           nm = str(ndk / "llvm/bin/llvm-nm") if (ndk / "llvm/bin/llvm-nm").is_file() else "nm"
-          so_path = Path("sdk/packages/pocket_flutter/ohos/libs/arm64-v8a/libpocket_flutter.so")
+          so_path = Path("sdk/packages/pocket_ohos/ohos/libs/arm64-v8a/libpocket_flutter.so")
           lds_path = Path("sdk/native/exported_symbols_gnu.lds")
 
           header = subprocess.check_output([readelf, "-h", str(so_path)], text=True)
@@ -2203,7 +2203,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: pocket-ohos-arm64-v8a
-          path: pocket-source/sdk/packages/pocket_flutter/ohos/libs/arm64-v8a/libpocket_flutter.so
+          path: pocket-source/sdk/packages/pocket_ohos/ohos/libs/arm64-v8a/libpocket_flutter.so
           if-no-files-found: error
           retention-days: 3
 

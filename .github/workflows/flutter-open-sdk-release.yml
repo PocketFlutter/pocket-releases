@@ -374,7 +374,7 @@ jobs:
           python3 sdk/scripts/prepare_upstream.py
           cargo fetch --locked --manifest-path sdk/native/Cargo.toml
           bash sdk/scripts/build_native.sh ohos
-          so_path="sdk/packages/pocket_flutter/ohos/libs/arm64-v8a/libpocket_flutter.so"
+          so_path="sdk/packages/pocket_ohos/ohos/libs/arm64-v8a/libpocket_flutter.so"
           test -s "$so_path"
           rm -f "$log_file"
           printf 'Built and verified OHOS arm64-v8a libpocket_flutter.so\n' >&3
@@ -382,7 +382,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: pocket-flutter-ohos-arm64
-          path: pocket-source/sdk/packages/pocket_flutter/ohos/libs/arm64-v8a/libpocket_flutter.so
+          path: pocket-source/sdk/packages/pocket_ohos/ohos/libs/arm64-v8a/libpocket_flutter.so
           if-no-files-found: error
           retention-days: 1
 
