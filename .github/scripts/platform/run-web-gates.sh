@@ -44,7 +44,7 @@ fail_gate() {
   local note="$3"
   record_gate "$gate" "FAIL" "$category" "$note"
   flush_summary "FAILED"
-  printf '::error::Platform Web CI gate failed (gate=%s, category=%s)\n' "$gate" "$category" >&3
+  printf '::error::Platform Web CI gate failed (gate=%s, category=%s, detail=%s)\n' "$gate" "$category" "$note" >&3
   exit 1
 }
 
@@ -101,7 +101,16 @@ printf 'PASS: web-unit-tests\n' >&3
 # 2b. Compile Pocket UI WASM console when web/console-app exists
 if [[ -f web/console-app/pocket.json ]]; then
   if ! run_private pocket-console-build 5m bash "$SCRIPTS_DIR/build-pocket-console.sh"; then
-    fail_gate "pocket-console-build" "pocket_console_build_failed" "Failed compiling Pocket UI web/console-app into internal/workspaces/webassets/dist (raw output withheld)"
+    CONSOLE_ERR="$(
+      node - "$WORK_TMP/pocket-console-build.log" <<'NODE'
+const { readFileSync } = require("node:fs");
+const raw = readFileSync(process.argv[2], "utf8");
+const lines = raw.split(/\r?\n/).map((l) => l.replace(/\/home\/runner\/work\/[^\s"']+/g, "<workspace>").trim()).filter(Boolean);
+const tail = lines.slice(-6).join(" | ").slice(0, 360);
+process.stdout.write(tail || "no stderr captured");
+NODE
+    )"
+    fail_gate "pocket-console-build" "pocket_console_build_failed" "Failed compiling Pocket UI web/console-app (${CONSOLE_ERR})"
   fi
   record_gate "pocket-console-build" "PASS" "none" "Compiled \`web/console-app\` to WASM + QuickJS bytecode (\`internal/workspaces/webassets/dist\`)"
   printf 'PASS: pocket-console-build\n' >&3

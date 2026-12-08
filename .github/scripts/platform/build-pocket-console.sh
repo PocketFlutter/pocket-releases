@@ -32,6 +32,22 @@ done
 chmod +x "$TOOLCHAIN_DIR/tools/bin/pocketjs_bytecode" "$TOOLCHAIN_DIR/tools/bin/pocket_probe"
 
 if [[ ! -d "$TOOLCHAIN_DIR/tools/compiler/node_modules" ]]; then
+  node - "$TOOLCHAIN_DIR/tools/compiler/package.json" <<'NODE'
+const { existsSync, readFileSync, writeFileSync } = require("node:fs");
+const p = process.argv[2];
+if (existsSync(p)) {
+  const pkg = JSON.parse(readFileSync(p, "utf8"));
+  delete pkg.workspaces;
+  for (const field of ["dependencies", "devDependencies", "optionalDependencies"]) {
+    if (pkg[field] && typeof pkg[field] === "object") {
+      for (const [k, v] of Object.entries(pkg[field])) {
+        if (typeof v === "string" && v.startsWith("workspace:")) delete pkg[field][k];
+      }
+    }
+  }
+  writeFileSync(p, JSON.stringify(pkg, null, 2) + "\n");
+}
+NODE
   bun install --ignore-scripts --cwd "$TOOLCHAIN_DIR/tools/compiler"
 fi
 

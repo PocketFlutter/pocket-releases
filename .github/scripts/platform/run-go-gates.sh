@@ -144,11 +144,14 @@ const { readFileSync } = require("node:fs");
 const log = readFileSync(process.argv[2], "utf8");
 const passCount = (log.match(/^--- PASS: /gm) || []).length;
 const failCount = (log.match(/^--- FAIL: /gm) || []).length;
-process.stdout.write(`Go -race/PostgreSQL suite failed (${passCount} passed, ${failCount} failed; raw output withheld)`);
+const failedNames = [...log.matchAll(/^--- FAIL: ([^\s(]+)/gm)].map((m) => m[1]).slice(0, 10);
+const failedPkgs = [...log.matchAll(/^FAIL\s+([^\s\t]+)/gm)].map((m) => m[1]).slice(0, 6);
+const detail = failedNames.length ? `failed=[${failedNames.join(", ")}]` : (failedPkgs.length ? `pkgs=[${failedPkgs.join(", ")}]` : "build_or_panic");
+process.stdout.write(`Go -race/PostgreSQL suite failed (${passCount} passed, ${failCount} failed; ${detail}; raw output withheld)`);
 NODE
   )"
   record_gate "go-test-race-postgres" "FAIL" "go_race_or_postgres_test_failed" "$TEST_SUMMARY"
-  printf '::error::Platform Go CI gate failed (gate=go-test-race-postgres, category=go_race_or_postgres_test_failed)\n' >&3
+  printf '::error::Platform Go CI gate failed (gate=go-test-race-postgres, category=go_race_or_postgres_test_failed, summary=%s)\n' "$TEST_SUMMARY" >&3
   OVERALL_STATUS=1
 elif ! TEST_COUNTS="$(
   node - "$WORK_TMP/go-test-race.log" <<'NODE'
