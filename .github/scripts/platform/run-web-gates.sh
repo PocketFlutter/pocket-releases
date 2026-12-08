@@ -98,6 +98,15 @@ fi
 record_gate "web-unit-tests" "PASS" "none" "Workspace & baseline TypeScript unit tests passed"
 printf 'PASS: web-unit-tests\n' >&3
 
+# 2b. Compile Pocket UI WASM console when web/console-app exists
+if [[ -f web/console-app/pocket.json ]]; then
+  if ! run_private pocket-console-build 5m bash "$SCRIPTS_DIR/build-pocket-console.sh"; then
+    fail_gate "pocket-console-build" "pocket_console_build_failed" "Failed compiling Pocket UI web/console-app into internal/workspaces/webassets/dist (raw output withheld)"
+  fi
+  record_gate "pocket-console-build" "PASS" "none" "Compiled \`web/console-app\` to WASM + QuickJS bytecode (\`internal/workspaces/webassets/dist\`)"
+  printf 'PASS: pocket-console-build\n' >&3
+fi
+
 # 3. Production bundle build (bun run build -> dist/web/{console,ops}/index.html)
 rm -rf -- dist/web
 if ! run_private web-build 3m bun run build; then
@@ -108,10 +117,28 @@ for required_asset in dist/web/console/index.html dist/web/ops/index.html dist/w
     fail_gate "web-bundle-build" "web_bundle_build_failed" "Missing or empty build output \`${required_asset}\`"
   fi
 done
-WEB_SHA256="$(
-  cd dist/web &&
-  LC_ALL=C sha256sum console/index.html ops/index.html manifest.json | sha256sum | awk '{print $1}'
-)"
+if [[ -f web/console-app/pocket.json ]]; then
+  for console_asset in \
+    dist/web/console/assets/boot.js \
+    dist/web/console/assets/dist/pocket.config.json \
+    dist/web/console/assets/dist/app.qjbc \
+    dist/web/console/assets/dist/app.pak \
+    dist/web/console/assets/dist/pocket-web.js \
+    dist/web/console/assets/dist/engine/pocketjs.wasm; do
+    if [[ ! -s "$console_asset" ]]; then
+      fail_gate "web-bundle-build" "web_bundle_build_failed" "Missing or empty Pocket console asset \`${console_asset}\`"
+    fi
+  done
+  WEB_SHA256="$(
+    cd dist/web &&
+    find . -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | awk '{print $1}'
+  )"
+else
+  WEB_SHA256="$(
+    cd dist/web &&
+    LC_ALL=C sha256sum console/index.html ops/index.html manifest.json | sha256sum | awk '{print $1}'
+  )"
+fi
 record_gate "web-bundle-build" "PASS" "none" "\`dist/web/{console,ops}/index.html\` built (\`sha256:${WEB_SHA256:0:12}…\`)"
 printf 'PASS: web-bundle-build (sha256:%s...)\n' "${WEB_SHA256:0:12}" >&3
 
@@ -146,7 +173,7 @@ if [[ -n "$CHROME_BIN" ]]; then
   SMOKE_ARGS+=(--chrome-bin "$CHROME_BIN")
 fi
 
-if ! run_private web-smoke 2m env PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-}" \
+if ! run_private web-smoke 3m env PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-}" \
   node "$PW_RUNNER_DIR/smoke-web-workspaces.mjs" "${SMOKE_ARGS[@]}"; then
   fail_gate "web-browser-smoke" "web_browser_smoke_failed" "Headless browser smoke failed on /console or /ops (uncaught error, CSP, or DOM check)"
 fi

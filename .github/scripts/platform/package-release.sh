@@ -39,7 +39,14 @@ run_private() {
     timeout --kill-after=10s "$limit" "$@" > "$WORK_TMP/$log_name.log" 2>&1
 }
 
-# 1. Build reproducible static Go binary and Web bundle once
+# 1. Build Pocket UI WASM console (if present) before Go embeds internal/workspaces/webassets/dist,
+#    then build reproducible static Go binary and Web bundle once
+if [[ -f web/console-app/pocket.json ]]; then
+  run_private pocket-console-build 5m bash "$SCRIPTS_DIR/build-pocket-console.sh"
+  test -s internal/workspaces/webassets/dist/app.qjbc
+  test -s internal/workspaces/webassets/dist/engine/pocketjs.wasm
+fi
+
 run_private go-mod-download 3m go mod download
 run_private go-mod-verify 2m go mod verify
 mkdir -p "$WORK_TMP/context/contracts"
@@ -53,6 +60,12 @@ fi
 rm -rf -- dist/web
 run_private web-build 3m bun run build
 
+if [[ -f web/console-app/pocket.json ]]; then
+  test -s dist/web/console/assets/boot.js
+  test -s dist/web/console/assets/dist/app.qjbc
+  test -s dist/web/console/assets/dist/engine/pocketjs.wasm
+fi
+
 cp /etc/ssl/certs/ca-certificates.crt "$WORK_TMP/context/ca-certificates.crt"
 cp -R ./contracts/platform "$WORK_TMP/context/contracts/platform"
 cp -R ./dist/web "$WORK_TMP/context/web"
@@ -62,10 +75,17 @@ chmod -R a+rX "$WORK_TMP/context/contracts" "$WORK_TMP/context/web"
 cp "$SCRIPTS_DIR/Dockerfile.release" "$WORK_TMP/context/Dockerfile"
 
 BINARY_SHA256="$(sha256sum "$WORK_TMP/context/pocket-platform" | awk '{print $1}')"
-WEB_BUNDLE_SHA256="$(
-  cd "$WORK_TMP/context/web" &&
-  LC_ALL=C sha256sum console/index.html ops/index.html manifest.json | sha256sum | awk '{print $1}'
-)"
+if [[ -f "$WORK_TMP/context/web/console/assets/dist/pocket.config.json" ]]; then
+  WEB_BUNDLE_SHA256="$(
+    cd "$WORK_TMP/context/web" &&
+    find . -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | awk '{print $1}'
+  )"
+else
+  WEB_BUNDLE_SHA256="$(
+    cd "$WORK_TMP/context/web" &&
+    LC_ALL=C sha256sum console/index.html ops/index.html manifest.json | sha256sum | awk '{print $1}'
+  )"
+fi
 CONTRACTS_SHA256="$(
   cd "$WORK_TMP/context/contracts/platform" &&
   LC_ALL=C sha256sum ./*.schema.json | sha256sum | awk '{print $1}'

@@ -42,6 +42,11 @@ on:
         required: false
         default: false
         type: boolean
+      pocket_sdk_sha:
+        description: Optional exact 40-hex commit SHA on PocketFlutter/Pocket main for compiling web/console-app (defaults to Pocket main HEAD when web/console-app exists)
+        required: false
+        default: ""
+        type: string
   pull_request:
     paths:
       - ".github/workflows/platform-source-ci.yml"
@@ -132,6 +137,7 @@ jobs:
       source_ref_label: ${{ steps.gate.outputs.source_ref_label }}
       source_epoch: ${{ steps.gate.outputs.source_epoch }}
       status_context: ${{ steps.gate.outputs.status_context }}
+      has_pocket_console_app: ${{ steps.gate.outputs.has_pocket_console_app }}
     steps:
       - name: Validate dispatch inputs and platform-only read credential
         env:
@@ -139,6 +145,7 @@ jobs:
           SOURCE_SHA: ${{ inputs.source_sha }}
           SOURCE_BRANCH: ${{ inputs.source_branch }}
           SOURCE_PR: ${{ inputs.source_pr }}
+          POCKET_SDK_SHA: ${{ inputs.pocket_sdk_sha }}
           PUBLISH_RELEASE: ${{ inputs.publish_release }}
           PROMOTE_STAGING: ${{ inputs.promote_staging }}
           PROMOTE_PRODUCTION: ${{ inputs.promote_production }}
@@ -154,6 +161,9 @@ jobs:
           }
           [[ "$PLATFORM_SSH_KEY_AVAILABLE" == "true" ]] || fail_input "Missing platform-only read credential POCKET_PLATFORM_SOURCE_SSH_KEY"
           [[ "$SOURCE_SHA" =~ ^[0-9a-fA-F]{40}$ ]] || fail_input "Expected a 40-character hexadecimal source_sha"
+          if [[ -n "$POCKET_SDK_SHA" && ! "$POCKET_SDK_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            fail_input "Expected a 40-character hexadecimal pocket_sdk_sha"
+          fi
 
           if [[ -n "$SOURCE_PR" ]]; then
             [[ "$SOURCE_PR" =~ ^[1-9][0-9]{0,9}$ ]] || fail_input "source_pr must be a positive integer PR number"
@@ -233,17 +243,26 @@ jobs:
           fi
           source_epoch="$(git show -s --format=%ct HEAD)"
           status_context="pocket-releases/platform-source-ci"
+          if [[ -f web/console-app/pocket.json ]]; then
+            has_pocket_console_app="true"
+            console_ui_mode="pocket-ui-wasm (web/console-app)"
+          else
+            has_pocket_console_app="false"
+            console_ui_mode="legacy-html"
+          fi
           {
             printf 'source_sha=%s\n' "$expected"
             printf 'source_ref_label=%s\n' "$ref_label"
             printf 'source_epoch=%s\n' "$source_epoch"
             printf 'status_context=%s\n' "$status_context"
+            printf 'has_pocket_console_app=%s\n' "$has_pocket_console_app"
           } >> "$GITHUB_OUTPUT"
           {
             printf '### Canonical Source Verification (PASSED)\n\n'
             printf -- '- **Repository**: `PocketFlutter/pocket-platform`\n'
             printf -- '- **Verified SHA**: `%s`\n' "$expected"
             printf -- '- **Canonical Ref**: `%s`\n' "$ref_label"
+            printf -- '- **Console UI Mode**: `%s`\n' "$console_ui_mode"
             printf -- '- **Read Credential**: `POCKET_PLATFORM_SOURCE_SSH_KEY` (platform-scoped, `persist-credentials: false`)\n\n'
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -278,6 +297,177 @@ jobs:
         if: always()
         working-directory: ${{ github.workspace }}
         run: rm -rf -- platform-source
+
+  pocket-web-toolchain:
+    name: pocket-web-toolchain
+    needs: [workflow-selftest, verify-source]
+    if: github.event_name == 'workflow_dispatch' && needs.verify-source.outputs.has_pocket_console_app == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    # Isolated Pocket SDK toolchain builder: holds ONLY POCKET_SOURCE_SSH_KEY,
+    # never accesses pocket-platform or any POCKET_PLATFORM_* / deployment secrets,
+    # and stages only the public-safe distributable Web SDK toolchain subset.
+    permissions:
+      contents: read
+    environment: pocket-source-ci
+    steps:
+      - name: Validate Pocket SDK read credential and optional SHA input
+        env:
+          POCKET_SDK_SHA: ${{ inputs.pocket_sdk_sha }}
+          POCKET_SSH_KEY_AVAILABLE: ${{ secrets.POCKET_SOURCE_SSH_KEY != '' }}
+        run: |
+          set -euo pipefail
+          [[ "$POCKET_SSH_KEY_AVAILABLE" == "true" ]] || { echo "::error::Missing POCKET_SOURCE_SSH_KEY"; exit 1; }
+          if [[ -n "$POCKET_SDK_SHA" && ! "$POCKET_SDK_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "::error::Expected a 40-character hexadecimal pocket_sdk_sha"
+            exit 1
+          fi
+
+      - name: Checkout Pocket SDK source for Web toolchain build
+        uses: actions/checkout@v7
+        with:
+          repository: PocketFlutter/Pocket
+          ref: ${{ inputs.pocket_sdk_sha || 'main' }}
+          path: pocket-source
+          ssh-key: ${{ secrets.POCKET_SOURCE_SSH_KEY }}
+          persist-credentials: false
+          show-progress: false
+          fetch-depth: 0
+
+      - name: Verify canonical PocketFlutter/Pocket main ancestry
+        working-directory: pocket-source
+        env:
+          POCKET_SDK_SHA: ${{ inputs.pocket_sdk_sha }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$POCKET_SDK_SHA" ]]; then
+            expected="${POCKET_SDK_SHA,,}"
+            if git symbolic-ref -q HEAD >/dev/null || [[ "$(git rev-parse --verify HEAD 2>/dev/null)" != "$expected" ]]; then
+              echo "::error::Pocket SDK checkout HEAD does not match pocket_sdk_sha"
+              exit 1
+            fi
+            if ! git merge-base --is-ancestor "$expected" refs/remotes/origin/main >/dev/null 2>&1; then
+              echo "::error::pocket_sdk_sha is not in canonical PocketFlutter/Pocket main history"
+              exit 1
+            fi
+          else
+            main_tip="$(git rev-parse --verify refs/remotes/origin/main^{commit} 2>/dev/null)"
+            if [[ "$(git rev-parse --verify HEAD 2>/dev/null)" != "$main_tip" ]]; then
+              echo "::error::Pocket SDK checkout HEAD does not match refs/remotes/origin/main"
+              exit 1
+            fi
+          fi
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.9
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.1
+          targets: wasm32-unknown-unknown
+
+      - name: Build and stage distributable Web SDK toolchain (redacted)
+        working-directory: pocket-source/sdk
+        env:
+          STAGED_DIR: ${{ github.workspace }}/staged-web-toolchain
+          POCKET_WECHAT_LLVM_AR: /usr/bin/llvm-ar
+        run: |
+          set -euo pipefail
+          exec 3>&1
+          trap 'echo "::error::Pocket Web SDK toolchain build or staging failed (category=pocket_console_build_failed)" >&3' ERR
+          exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
+
+          sudo apt-get update
+          sudo apt-get install -y llvm lld patch
+
+          python3 scripts/prepare_upstream.py
+          bun install --frozen-lockfile --cwd .cache/pocketjs
+          bun scripts/build_web_engine.ts --outdir=.pocket-build/web-engine
+          cargo build --locked --release --manifest-path native/Cargo.toml --bin pocketjs_bytecode --bin pocket_probe
+          SDK_VERSION="$(node -p "JSON.parse(require('node:fs').readFileSync('package.json','utf8')).version")"
+          bun scripts/package_toolchain.ts --out=.pocket-build/toolchain-package --force --version="$SDK_VERSION"
+
+          rm -rf -- "$STAGED_DIR"
+          mkdir -p "$STAGED_DIR/tools" "$STAGED_DIR/sdk"
+          node --input-type=module - "$PWD" "$STAGED_DIR" <<'JS'
+          import { cpSync, existsSync, mkdirSync } from "node:fs";
+          import { join, relative, resolve } from "node:path";
+
+          const sdkRoot = resolve(process.argv[2]);
+          const stagedDir = resolve(process.argv[3]);
+
+          cpSync(join(sdkRoot, ".pocket-build/toolchain-package"), join(stagedDir, "tools"), {
+            recursive: true,
+            force: true,
+          });
+          cpSync(join(sdkRoot, "package.json"), join(stagedDir, "sdk/package.json"), { force: true });
+          const rootLicense = join(sdkRoot, "../LICENSE");
+          const sdkLicense = join(sdkRoot, "LICENSE");
+          if (existsSync(rootLicense)) {
+            cpSync(rootLicense, join(stagedDir, "sdk/LICENSE"), { force: true });
+          } else if (existsSync(sdkLicense)) {
+            cpSync(sdkLicense, join(stagedDir, "sdk/LICENSE"), { force: true });
+          }
+
+          cpSync(join(sdkRoot, "scripts"), join(stagedDir, "sdk/scripts"), {
+            recursive: true,
+            force: true,
+            filter: (src) => {
+              const rel = relative(join(sdkRoot, "scripts"), src);
+              if (!rel) return true;
+              const parts = rel.split(/[\\/]/);
+              return parts[0] !== "tests";
+            },
+          });
+
+          cpSync(join(sdkRoot, "packages"), join(stagedDir, "sdk/packages"), {
+            recursive: true,
+            force: true,
+            filter: (src) => {
+              const rel = relative(join(sdkRoot, "packages"), src);
+              if (!rel) return true;
+              const parts = rel.split(/[\\/]/);
+              return !parts.some((p) => p === "test" || p === "tests" || p === "node_modules");
+            },
+          });
+          mkdirSync(join(stagedDir, "sdk"), { recursive: true });
+          JS
+
+          for required_file in \
+            "$STAGED_DIR/tools/bin/pocketjs_bytecode" \
+            "$STAGED_DIR/tools/bin/pocket_probe" \
+            "$STAGED_DIR/tools/engine/pocketjs.wasm" \
+            "$STAGED_DIR/tools/web/pocket-web.js" \
+            "$STAGED_DIR/tools/manifest.json" \
+            "$STAGED_DIR/sdk/package.json" \
+            "$STAGED_DIR/sdk/scripts/build_web.ts" \
+            "$STAGED_DIR/sdk/packages/pocket_ui/package.json"; do
+            test -s "$required_file"
+          done
+
+          printf 'PASS: Staged distributable Pocket Web SDK toolchain (%s)\n' "$SDK_VERSION" >&3
+          printf -- '- **pocket-web-toolchain**: Staged public-safe Web SDK toolchain (`%s`)\n' "$SDK_VERSION" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload staged distributable Web SDK toolchain
+        uses: actions/upload-artifact@v7
+        with:
+          name: pocket-web-toolchain
+          path: staged-web-toolchain
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Remove private Pocket checkout and staging tree
+        if: always()
+        working-directory: ${{ github.workspace }}
+        run: rm -rf -- pocket-source staged-web-toolchain
 
   go-postgres-contracts:
     name: go-postgres-contracts
@@ -365,9 +555,14 @@ jobs:
 
   web-bundle-and-smoke:
     name: web-bundle-and-smoke
-    needs: [workflow-selftest, verify-source]
+    needs: [workflow-selftest, verify-source, pocket-web-toolchain]
+    if: >-
+      !cancelled() &&
+      needs.workflow-selftest.result == 'success' &&
+      needs.verify-source.result == 'success' &&
+      (needs.pocket-web-toolchain.result == 'success' || needs.pocket-web-toolchain.result == 'skipped')
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     permissions:
       contents: read
     environment: pocket-source-ci
@@ -386,6 +581,13 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.3.9
+
+      - name: Download staged Pocket Web SDK toolchain
+        if: needs.verify-source.outputs.has_pocket_console_app == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: pocket-web-toolchain
+          path: pocket-web-toolchain
 
       - name: Checkout private Platform source at verified SHA
         uses: actions/checkout@v7
@@ -418,24 +620,30 @@ jobs:
         working-directory: platform-source
         env:
           PLATFORM_CI_SCRIPTS_DIR: ${{ github.workspace }}/.github/scripts/platform
+          POCKET_WEB_TOOLCHAIN_DIR: ${{ needs.verify-source.outputs.has_pocket_console_app == 'true' && format('{0}/pocket-web-toolchain', github.workspace) || '' }}
         run: bash "$PLATFORM_CI_SCRIPTS_DIR/run-web-gates.sh"
 
       - name: Remove private source and temporary browser state
         if: always()
         working-directory: ${{ github.workspace }}
-        run: rm -rf -- platform-source "$RUNNER_TEMP"/platform-web-gates.*
+        run: rm -rf -- platform-source pocket-web-toolchain "$RUNNER_TEMP"/platform-web-gates.*
 
   package-release:
     name: package-release-once
-    needs: [verify-source, go-postgres-contracts, web-bundle-and-smoke]
+    needs: [verify-source, pocket-web-toolchain, go-postgres-contracts, web-bundle-and-smoke]
     if: >-
+      !cancelled() &&
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main' &&
+      needs.verify-source.result == 'success' &&
+      needs.go-postgres-contracts.result == 'success' &&
+      needs.web-bundle-and-smoke.result == 'success' &&
+      (needs.pocket-web-toolchain.result == 'success' || needs.pocket-web-toolchain.result == 'skipped') &&
       inputs.publish_release &&
       inputs.source_branch == '' &&
       inputs.source_pr == ''
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     # Separated publish permissions (check jobs never receive packages/id-token write;
     # deployment secrets remain strictly isolated in platform-staging / platform-production).
     permissions:
@@ -474,6 +682,13 @@ jobs:
 
       - uses: docker/setup-buildx-action@v3
 
+      - name: Download staged Pocket Web SDK toolchain
+        if: needs.verify-source.outputs.has_pocket_console_app == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: pocket-web-toolchain
+          path: pocket-web-toolchain
+
       - name: Authenticate to private container registry when push is configured
         env:
           IMAGE_REPO: ${{ vars.PLATFORM_IMAGE_REPOSITORY }}
@@ -506,6 +721,7 @@ jobs:
         working-directory: platform-source
         env:
           PLATFORM_CI_SCRIPTS_DIR: ${{ github.workspace }}/.github/scripts/platform
+          POCKET_WEB_TOOLCHAIN_DIR: ${{ needs.verify-source.outputs.has_pocket_console_app == 'true' && format('{0}/pocket-web-toolchain', github.workspace) || '' }}
           SOURCE_SHA: ${{ needs.verify-source.outputs.source_sha }}
           SOURCE_EPOCH: ${{ needs.verify-source.outputs.source_epoch }}
           PLATFORM_IMAGE_REPOSITORY: ${{ vars.PLATFORM_IMAGE_REPOSITORY }}
@@ -518,7 +734,7 @@ jobs:
         run: |
           docker logout "${{ vars.PLATFORM_REGISTRY_HOST || 'ghcr.io' }}" >/dev/null 2>&1 || true
           chmod -R u+w "$RUNNER_TEMP"/platform-package-release.* 2>/dev/null || true
-          rm -rf -- platform-source "$RUNNER_TEMP"/platform-package-release.*
+          rm -rf -- platform-source pocket-web-toolchain "$RUNNER_TEMP"/platform-package-release.*
 
   promote-staging:
     name: promote-staging-by-digest
@@ -617,7 +833,7 @@ jobs:
 
   report-source-status:
     name: report-source-status
-    needs: [verify-source, go-postgres-contracts, web-bundle-and-smoke]
+    needs: [verify-source, pocket-web-toolchain, go-postgres-contracts, web-bundle-and-smoke]
     if: always() && github.event_name == 'workflow_dispatch' && needs.verify-source.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -632,18 +848,19 @@ jobs:
           SOURCE_SHA: ${{ needs.verify-source.outputs.source_sha }}
           SOURCE_REF_LABEL: ${{ needs.verify-source.outputs.source_ref_label }}
           STATUS_CONTEXT: ${{ needs.verify-source.outputs.status_context }}
+          TOOLCHAIN_RESULT: ${{ needs.pocket-web-toolchain.result }}
           GO_RESULT: ${{ needs.go-postgres-contracts.result }}
           WEB_RESULT: ${{ needs.web-bundle-and-smoke.result }}
           REQUIRE_STATUS_REPORT: ${{ inputs.require_status_report }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          if [[ "$GO_RESULT" == "success" && "$WEB_RESULT" == "success" ]]; then
+          if [[ "$GO_RESULT" == "success" && "$WEB_RESULT" == "success" && ( "$TOOLCHAIN_RESULT" == "success" || "$TOOLCHAIN_RESULT" == "skipped" ) ]]; then
             final_state="success"
             desc="Centralized Pocket Platform Go/PG/Contracts/Web gates passed"
           else
             final_state="failure"
-            desc="Centralized Pocket Platform CI failed (go=${GO_RESULT}, web=${WEB_RESULT})"
+            desc="Centralized Pocket Platform CI failed (toolchain=${TOOLCHAIN_RESULT}, go=${GO_RESULT}, web=${WEB_RESULT})"
           fi
           {
             printf '## Pocket Platform Source CI Summary\n\n'
@@ -652,6 +869,7 @@ jobs:
             printf '| Source Repository | `PocketFlutter/pocket-platform` |\n'
             printf '| Verified Commit SHA | `%s` |\n' "$SOURCE_SHA"
             printf '| Canonical Source Ref | `%s` |\n' "$SOURCE_REF_LABEL"
+            printf '| `pocket-web-toolchain` | **%s** |\n' "$TOOLCHAIN_RESULT"
             printf '| `go-postgres-contracts` | **%s** |\n' "$GO_RESULT"
             printf '| `web-bundle-and-smoke` | **%s** |\n' "$WEB_RESULT"
             printf '| Overall Check Verdict | **%s** |\n\n' "${final_state^^}"

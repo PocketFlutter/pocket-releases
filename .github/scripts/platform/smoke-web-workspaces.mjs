@@ -5,11 +5,25 @@
 
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { extname, join, relative, resolve } from "node:path";
 
 const ORIGIN = "http://platform-smoke.local";
-const WORKSPACE_CSP =
+const LEGACY_WORKSPACE_CSP =
   "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'";
+const POCKET_WORKSPACE_CSP =
+  "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; frame-ancestors 'none'; base-uri 'none'";
+
+const ASSET_MIME_TYPES = {
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".wasm": "application/wasm",
+  ".qjbc": "application/octet-stream",
+  ".pak": "application/octet-stream",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+};
 
 function parseArgs(argv) {
   const out = { webDir: "", executablePath: process.env.CHROME_EXECUTABLE_PATH || "", selftest: false };
@@ -55,10 +69,14 @@ function validateWebBundleLayout(webDir) {
   ) {
     throw new Error("invalid_web_manifest_entrypoints");
   }
-  return { root, consolePath, opsPath };
+  const assetsRoot = join(root, "console", "assets");
+  const isPocketUiMode =
+    existsSync(join(assetsRoot, "boot.js")) &&
+    existsSync(join(assetsRoot, "dist", "pocket.config.json"));
+  return { root, consolePath, opsPath, assetsRoot, isPocketUiMode };
 }
 
-async function verifyRoute(context, routePath, expectedWorkspace) {
+async function verifyRoute(context, routePath, expectedWorkspace, isPocketUiMode) {
   const page = await context.newPage();
   let uncaughtExceptions = 0;
   let consoleErrors = 0;
@@ -78,7 +96,7 @@ async function verifyRoute(context, routePath, expectedWorkspace) {
 
   try {
     const response = await page.goto(`${ORIGIN}${routePath}`, { waitUntil: "load", timeout: 15000 });
-    await page.waitForTimeout(100);
+    await page.waitForTimeout(isPocketUiMode ? 1200 : 100);
 
     const status = response ? response.status() : 0;
     const cspHeader = response ? response.headers()["content-security-policy"] || "" : "";
@@ -86,22 +104,81 @@ async function verifyRoute(context, routePath, expectedWorkspace) {
       throw new Error(`unexpected_http_or_csp:${routePath}:${status}`);
     }
 
-    const dom = await page.evaluate(() => ({
-      readyState: document.readyState,
-      workspace: document.body ? document.body.getAttribute("data-workspace") : null,
-      titleLength: (document.title || "").trim().length,
-      hasHeader: Boolean(document.querySelector("header")),
-      hasMain: Boolean(document.querySelector("main")),
-      buttonCount: document.querySelectorAll("button").length,
-      outputCount: document.querySelectorAll("pre").length,
-    }));
+    if (isPocketUiMode) {
+      await page.waitForFunction(
+        () => {
+          const canvas = document.querySelector("canvas");
+          if (!canvas) return false;
+          const rect = canvas.getBoundingClientRect();
+          return rect.width >= 200 && rect.height >= 200 && canvas.width > 0 && canvas.height > 0;
+        },
+        { timeout: 10000 },
+      );
+      await page.waitForTimeout(400);
+      const dom = await page.evaluate(() => {
+        const canvas = document.querySelector("canvas");
+        const navLinks = Array.from(document.querySelectorAll("nav a")).map((a) => a.getAttribute("href"));
+        let nonBlankCanvas = false;
+        if (canvas) {
+          try {
+            const ctx = canvas.getContext("2d");
+            if (ctx && canvas.width > 0 && canvas.height > 0) {
+              const w = canvas.width;
+              const h = canvas.height;
+              const px = ctx.getImageData(0, 0, w, h).data;
+              const firstR = px[0], firstG = px[1], firstB = px[2], firstA = px[3];
+              const step = 16;
+              for (let y = 0; y < h && !nonBlankCanvas; y += step) {
+                for (let x = 0; x < w; x += step) {
+                  const i = (y * w + x) * 4;
+                  if (px[i] !== firstR || px[i + 1] !== firstG || px[i + 2] !== firstB || px[i + 3] !== firstA) {
+                    nonBlankCanvas = true;
+                    break;
+                  }
+                }
+              }
+            }
+          } catch {
+            nonBlankCanvas = true;
+          }
+        }
+        return {
+          readyState: document.readyState,
+          workspace: document.body ? document.body.getAttribute("data-workspace") : null,
+          titleLength: (document.title || "").trim().length,
+          hasCanvas: Boolean(canvas),
+          nonBlankCanvas,
+          navLinks,
+        };
+      });
+      if (dom.readyState !== "complete" || dom.workspace !== expectedWorkspace) {
+        throw new Error(`workspace_dom_mismatch:${routePath}`);
+      }
+      if (!dom.hasCanvas || !dom.nonBlankCanvas || dom.titleLength === 0) {
+        throw new Error(`workspace_canvas_not_rendered:${routePath}`);
+      }
+      if (!dom.navLinks.includes("/console") || !dom.navLinks.includes("/ops") || !dom.navLinks.includes("/workbench")) {
+        throw new Error(`workspace_nav_links_missing:${routePath}`);
+      }
+    } else {
+      const dom = await page.evaluate(() => ({
+        readyState: document.readyState,
+        workspace: document.body ? document.body.getAttribute("data-workspace") : null,
+        titleLength: (document.title || "").trim().length,
+        hasHeader: Boolean(document.querySelector("header")),
+        hasMain: Boolean(document.querySelector("main")),
+        buttonCount: document.querySelectorAll("button").length,
+        outputCount: document.querySelectorAll("pre").length,
+      }));
 
-    if (dom.readyState !== "complete" || dom.workspace !== expectedWorkspace) {
-      throw new Error(`workspace_dom_mismatch:${routePath}`);
+      if (dom.readyState !== "complete" || dom.workspace !== expectedWorkspace) {
+        throw new Error(`workspace_dom_mismatch:${routePath}`);
+      }
+      if (!dom.hasHeader || !dom.hasMain || dom.titleLength === 0 || dom.buttonCount < 1 || dom.outputCount < 1) {
+        throw new Error(`workspace_controls_missing:${routePath}`);
+      }
     }
-    if (!dom.hasHeader || !dom.hasMain || dom.titleLength === 0 || dom.buttonCount < 1 || dom.outputCount < 1) {
-      throw new Error(`workspace_controls_missing:${routePath}`);
-    }
+
     if (uncaughtExceptions > 0 || consoleErrors > 0 || failedRequests > 0) {
       throw new Error(
         `browser_runtime_errors:${routePath}:exc=${uncaughtExceptions}:con=${consoleErrors}:req=${failedRequests}`,
@@ -114,13 +191,14 @@ async function verifyRoute(context, routePath, expectedWorkspace) {
 }
 
 async function runBrowserSmoke(webDir, executablePath) {
-  const { consolePath, opsPath } = validateWebBundleLayout(webDir);
+  const { consolePath, opsPath, assetsRoot, isPocketUiMode } = validateWebBundleLayout(webDir);
   const routeFiles = new Map([
     ["/console", consolePath],
     ["/console/", consolePath],
     ["/ops", opsPath],
     ["/ops/", opsPath],
   ]);
+  const activeCSP = isPocketUiMode ? POCKET_WORKSPACE_CSP : LEGACY_WORKSPACE_CSP;
 
   const pw = await import("playwright-core");
   const launchOpts = { headless: true, chromiumSandbox: false };
@@ -138,6 +216,47 @@ async function runBrowserSmoke(webDir, executablePath) {
         await route.fulfill({ status: 204, body: "" });
         return;
       }
+      if (isPocketUiMode && urlObj.pathname === "/healthz") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json; charset=utf-8",
+          body: JSON.stringify({ ok: true, service: "pocket-platform-smoke" }),
+        });
+        return;
+      }
+      if (isPocketUiMode && urlObj.pathname === "/v1/auth/capabilities") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json; charset=utf-8",
+          body: JSON.stringify({
+            authMode: "hybrid",
+            internalLoginRealms: ["user", "developer", "operator"],
+            externalEnabled: true,
+            externalRealms: ["user", "developer", "operator"],
+            externalProvider: {
+              issuer: "smoke",
+              capabilities: { phoneOtp: true, tokenIntrospect: true, subjectResolve: true, roleClaims: true, revocationEvents: true },
+            },
+          }),
+        });
+        return;
+      }
+      if (isPocketUiMode && urlObj.pathname.startsWith("/console/assets/")) {
+        const rel = urlObj.pathname.slice("/console/assets/".length);
+        const target = resolve(assetsRoot, rel);
+        const checkRel = relative(assetsRoot, target);
+        if (!rel || checkRel.startsWith("..") || !existsSync(target) || !statSync(target).isFile()) {
+          await route.fulfill({ status: 404, body: "Not found" });
+          return;
+        }
+        const mime = ASSET_MIME_TYPES[extname(target).toLowerCase()] || "application/octet-stream";
+        await route.fulfill({
+          status: 200,
+          headers: { "content-type": mime, "x-content-type-options": "nosniff" },
+          body: readFileSync(target),
+        });
+        return;
+      }
       const mapped = routeFiles.get(urlObj.pathname);
       if (!mapped) {
         await route.fulfill({
@@ -151,7 +270,7 @@ async function runBrowserSmoke(webDir, executablePath) {
         status: 200,
         headers: {
           "content-type": "text/html; charset=utf-8",
-          "content-security-policy": WORKSPACE_CSP,
+          "content-security-policy": activeCSP,
           "referrer-policy": "no-referrer",
           "x-frame-options": "DENY",
           "x-content-type-options": "nosniff",
@@ -160,12 +279,13 @@ async function runBrowserSmoke(webDir, executablePath) {
       });
     });
 
-    const consoleRes = await verifyRoute(context, "/console", "developer-console");
-    const opsRes = await verifyRoute(context, "/ops", "operations-admin");
+    const consoleRes = await verifyRoute(context, "/console", "developer-console", isPocketUiMode);
+    const opsRes = await verifyRoute(context, "/ops", "operations-admin", isPocketUiMode);
     await context.close();
 
     return {
       ok: true,
+      mode: isPocketUiMode ? "pocket-ui-wasm" : "legacy-html",
       routesVerified: [consoleRes.route, opsRes.route],
       uncaughtExceptions: 0,
       consoleErrors: 0,
