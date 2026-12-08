@@ -120,18 +120,39 @@ async function verifyRoute(context, routePath, expectedWorkspace, isPocketUiMode
 
     if (isPocketUiMode) {
       await page.waitForFunction(
+        () =>
+          Boolean(globalThis.__pocketConsoleRuntime) ||
+          document.getElementById("pocket-boot-status")?.dataset?.state === "error",
+        { timeout: 15000 },
+      ).catch(() => {});
+      await page.waitForFunction(
         () => {
           const canvas = document.querySelector("canvas");
           if (!canvas) return false;
           const rect = canvas.getBoundingClientRect();
-          return rect.width >= 200 && rect.height >= 200 && canvas.width > 0 && canvas.height > 0;
+          if (rect.width < 200 || rect.height < 200 || canvas.width <= 0 || canvas.height <= 0) return false;
+          const ctx = canvas.getContext("2d");
+          if (!ctx) return false;
+          const w = canvas.width;
+          const h = canvas.height;
+          const px = ctx.getImageData(0, 0, w, h).data;
+          const r0 = px[0], g0 = px[1], b0 = px[2], a0 = px[3];
+          for (let y = 0; y < h; y += 16) {
+            for (let x = 0; x < w; x += 16) {
+              const i = (y * w + x) * 4;
+              if (px[i] !== r0 || px[i + 1] !== g0 || px[i + 2] !== b0 || px[i + 3] !== a0) {
+                return true;
+              }
+            }
+          }
+          return false;
         },
-        { timeout: 10000 },
-      );
-      await page.waitForTimeout(400);
+        { timeout: 5000 },
+      ).catch(() => {});
       const dom = await page.evaluate(() => {
         const canvas = document.querySelector("canvas");
         const navLinks = Array.from(document.querySelectorAll("nav a")).map((a) => a.getAttribute("href"));
+        const bootEl = document.getElementById("pocket-boot-status");
         let nonBlankCanvas = false;
         if (canvas) {
           try {
@@ -162,6 +183,11 @@ async function verifyRoute(context, routePath, expectedWorkspace, isPocketUiMode
           titleLength: (document.title || "").trim().length,
           hasCanvas: Boolean(canvas),
           nonBlankCanvas,
+          hasRuntime: Boolean(globalThis.__pocketConsoleRuntime),
+          canvasW: canvas ? canvas.width : 0,
+          canvasH: canvas ? canvas.height : 0,
+          bootState: bootEl?.dataset?.state || "",
+          bootText: (bootEl?.textContent || "").slice(0, 80),
           navLinks,
         };
       });
@@ -169,7 +195,9 @@ async function verifyRoute(context, routePath, expectedWorkspace, isPocketUiMode
         throw new Error(`workspace_dom_mismatch:${routePath}`);
       }
       if (!dom.hasCanvas || !dom.nonBlankCanvas || dom.titleLength === 0) {
-        throw new Error(`workspace_canvas_not_rendered:${routePath}`);
+        throw new Error(
+          `workspace_canvas_not_rendered:${routePath}:rt=${dom.hasRuntime}:w=${dom.canvasW}:h=${dom.canvasH}:boot=${dom.bootState}:${dom.bootText}`,
+        );
       }
       if (!dom.navLinks.includes("/console") || !dom.navLinks.includes("/ops") || !dom.navLinks.includes("/workbench")) {
         throw new Error(`workspace_nav_links_missing:${routePath}`);
