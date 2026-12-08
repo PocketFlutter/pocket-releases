@@ -108,9 +108,9 @@ const raw = readFileSync(process.argv[2], "utf8");
 const clean = raw
   .split(/\r?\n/)
   .map((l) => l.replace(/\/home\/runner\/work\/[^\s"':)]+/g, "<workspace>").trim())
-  .filter((l) => l && !l.startsWith("at "));
-const errLines = clean.filter((l) => /(SyntaxError|TypeError|ReferenceError|Error:|Unexpected|pocket-agent-hint)/i.test(l));
-const pick = (errLines.length ? errLines.slice(0, 6) : clean.slice(-8)).join(" | ").slice(0, 500);
+  .filter((l) => l && !l.startsWith("at ") && !l.startsWith("[pocket-agent-hint]"));
+const errLines = clean.filter((l) => /(SyntaxError|TypeError|ReferenceError|Error:|build_web:|build_guest:|Unexpected)/i.test(l));
+const pick = (errLines.length ? errLines.slice(-6) : clean.slice(-8)).join(" | ").slice(0, 600);
 process.stdout.write(pick || "no stderr captured");
 NODE
     )"
