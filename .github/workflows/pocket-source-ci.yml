@@ -2130,11 +2130,11 @@ jobs:
             mkdir -p "${{ runner.temp }}/ohos-ndk-12"
             archive="$RUNNER_TEMP/ohos-sdk-public.tar.gz"
             curl -fSL "https://repo.huaweicloud.com/openharmony/os/5.0.0-Release/ohos-sdk-windows_linux-public.tar.gz" -o "$archive"
-            tar -xzf "$archive" -C "${{ runner.temp }}/ohos-ndk-12" linux/native-linux-x64-*.zip
-            native_zip=$(find "${{ runner.temp }}/ohos-ndk-12/linux" -name 'native-linux-x64-*.zip' | head -n 1)
+            tar --wildcards -xzf "$archive" -C "${{ runner.temp }}/ohos-ndk-12" '*native-linux-x64-*.zip'
+            native_zip=$(find "${{ runner.temp }}/ohos-ndk-12" -name 'native-linux-x64-*.zip' | head -n 1)
             test -n "$native_zip"
             unzip -q -o "$native_zip" -d "${{ runner.temp }}/ohos-ndk-12"
-            rm -rf "$archive" "${{ runner.temp }}/ohos-ndk-12/linux"
+            rm -rf "$archive" "$native_zip" "${{ runner.temp }}/ohos-ndk-12/linux"
           fi
           test -x "$ndk_root/llvm/bin/clang"
           test -x "$ndk_root/llvm/bin/llvm-ar"
