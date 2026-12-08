@@ -188,7 +188,8 @@ fi
 
 if ! run_private web-smoke 3m env PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-}" \
   node "$PW_RUNNER_DIR/smoke-web-workspaces.mjs" "${SMOKE_ARGS[@]}"; then
-  fail_gate "web-browser-smoke" "web_browser_smoke_failed" "Headless browser smoke failed on /console or /ops (uncaught error, CSP, or DOM check)"
+  SMOKE_ERR="$(tail -n 3 "$WORK_TMP/web-smoke.log" 2>/dev/null | tr '\n' ' ' | node -e 'process.stdout.write(require("node:fs").readFileSync(0,"utf8").trim().slice(0,500));' || true)"
+  fail_gate "web-browser-smoke" "web_browser_smoke_failed" "Headless browser smoke failed on /console or /ops (${SMOKE_ERR:-unknown})"
 fi
 record_gate "web-browser-smoke" "PASS" "none" "Headless Chromium verified \`/console\` & \`/ops\` (HTTP 200, strict CSP, 0 uncaught exceptions)"
 flush_summary "PASSED"

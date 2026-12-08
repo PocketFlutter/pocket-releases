@@ -81,17 +81,31 @@ async function verifyRoute(context, routePath, expectedWorkspace, isPocketUiMode
   let uncaughtExceptions = 0;
   let consoleErrors = 0;
   let failedRequests = 0;
+  const errorNotes = [];
+  const pushNote = (tag, detail) => {
+    if (errorNotes.length < 4) {
+      const clean = String(detail || "").replace(/[^A-Za-z0-9:._/ -]/g, "_").slice(0, 120);
+      errorNotes.push(`${tag}(${clean})`);
+    }
+  };
 
-  page.on("pageerror", () => {
+  page.on("pageerror", (err) => {
     uncaughtExceptions += 1;
+    pushNote("pageerror", err?.message || err);
   });
   page.on("console", (msg) => {
     if (msg.type() === "error") {
       consoleErrors += 1;
+      pushNote("console", msg.text());
     }
   });
-  page.on("requestfailed", () => {
+  page.on("requestfailed", (req) => {
     failedRequests += 1;
+    try {
+      pushNote("reqfail", `${new URL(req.url()).pathname}:${req.failure()?.errorText || "err"}`);
+    } catch {
+      pushNote("reqfail", "url");
+    }
   });
 
   try {
@@ -181,7 +195,7 @@ async function verifyRoute(context, routePath, expectedWorkspace, isPocketUiMode
 
     if (uncaughtExceptions > 0 || consoleErrors > 0 || failedRequests > 0) {
       throw new Error(
-        `browser_runtime_errors:${routePath}:exc=${uncaughtExceptions}:con=${consoleErrors}:req=${failedRequests}`,
+        `browser_runtime_errors:${routePath}:exc=${uncaughtExceptions}:con=${consoleErrors}:req=${failedRequests}:${errorNotes.join(";")}`,
       );
     }
     return { route: routePath, status };
