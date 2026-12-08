@@ -437,6 +437,20 @@ jobs:
               return !parts.some((p) => p === "test" || p === "tests" || p === "node_modules");
             },
           });
+          mkdirSync(join(stagedDir, "sdk/targets/wechat/template"), { recursive: true });
+          cpSync(
+            join(sdkRoot, "targets/wechat/template/wechat-admission.js"),
+            join(stagedDir, "sdk/targets/wechat/template/wechat-admission.js"),
+            { force: true },
+          );
+          if (existsSync(join(sdkRoot, "targets/web/platform_admission.js"))) {
+            mkdirSync(join(stagedDir, "sdk/targets/web"), { recursive: true });
+            cpSync(
+              join(sdkRoot, "targets/web/platform_admission.js"),
+              join(stagedDir, "sdk/targets/web/platform_admission.js"),
+              { force: true },
+            );
+          }
           mkdirSync(join(stagedDir, "sdk"), { recursive: true });
           JS
 
@@ -448,7 +462,8 @@ jobs:
             "$STAGED_DIR/tools/manifest.json" \
             "$STAGED_DIR/sdk/package.json" \
             "$STAGED_DIR/sdk/scripts/build_web.ts" \
-            "$STAGED_DIR/sdk/packages/pocket_ui/package.json"; do
+            "$STAGED_DIR/sdk/packages/pocket_ui/package.json" \
+            "$STAGED_DIR/sdk/targets/wechat/template/wechat-admission.js"; do
             test -s "$required_file"
           done
 
