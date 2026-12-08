@@ -105,9 +105,13 @@ if [[ -f web/console-app/pocket.json ]]; then
       node - "$WORK_TMP/pocket-console-build.log" <<'NODE'
 const { readFileSync } = require("node:fs");
 const raw = readFileSync(process.argv[2], "utf8");
-const lines = raw.split(/\r?\n/).map((l) => l.replace(/\/home\/runner\/work\/[^\s"']+/g, "<workspace>").trim()).filter(Boolean);
-const tail = lines.slice(-6).join(" | ").slice(0, 360);
-process.stdout.write(tail || "no stderr captured");
+const clean = raw
+  .split(/\r?\n/)
+  .map((l) => l.replace(/\/home\/runner\/work\/[^\s"':)]+/g, "<workspace>").trim())
+  .filter((l) => l && !l.startsWith("at "));
+const errLines = clean.filter((l) => /(SyntaxError|TypeError|ReferenceError|Error:|Unexpected|pocket-agent-hint)/i.test(l));
+const pick = (errLines.length ? errLines.slice(0, 6) : clean.slice(-8)).join(" | ").slice(0, 500);
+process.stdout.write(pick || "no stderr captured");
 NODE
     )"
     fail_gate "pocket-console-build" "pocket_console_build_failed" "Failed compiling Pocket UI web/console-app (${CONSOLE_ERR})"
