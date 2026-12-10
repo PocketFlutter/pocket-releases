@@ -1,11 +1,17 @@
-# Minimal zero-shell, non-root OCI image for Pocket Open Platform.
+# Minimal non-root OCI image for Pocket Open Platform with staged Pocket Web SDK toolchain.
 # Built once from verified canonical pocket-platform SHA and promoted by digest.
-FROM scratch
+FROM ubuntu:24.04
 
 COPY ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --chmod=0755 pocket-platform /usr/local/bin/pocket-platform
+COPY --chmod=0755 bun /usr/local/bin/bun
+COPY pocket-web-toolchain /opt/pocket-web-toolchain
 COPY contracts/platform /srv/pocket-platform/contracts/platform
 COPY web /srv/pocket-platform/web
+
+ENV POCKET_WEB_TOOLCHAIN_DIR=/opt/pocket-web-toolchain \
+    POCKET_BUN=/usr/local/bin/bun \
+    TMPDIR=/tmp
 
 WORKDIR /srv/pocket-platform
 USER 65532:65532

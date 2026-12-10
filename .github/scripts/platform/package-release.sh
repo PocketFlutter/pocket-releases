@@ -69,9 +69,15 @@ fi
 cp /etc/ssl/certs/ca-certificates.crt "$WORK_TMP/context/ca-certificates.crt"
 cp -R ./contracts/platform "$WORK_TMP/context/contracts/platform"
 cp -R ./dist/web "$WORK_TMP/context/web"
+if [[ -n "${POCKET_WEB_TOOLCHAIN_DIR:-}" && -d "$POCKET_WEB_TOOLCHAIN_DIR" ]]; then
+  cp -R "$POCKET_WEB_TOOLCHAIN_DIR" "$WORK_TMP/context/pocket-web-toolchain"
+else
+  mkdir -p "$WORK_TMP/context/pocket-web-toolchain"
+fi
+cp "$(command -v bun)" "$WORK_TMP/context/bun"
 chmod 0644 "$WORK_TMP/context/ca-certificates.crt"
-chmod 0755 "$WORK_TMP/context/pocket-platform"
-chmod -R a+rX "$WORK_TMP/context/contracts" "$WORK_TMP/context/web"
+chmod 0755 "$WORK_TMP/context/pocket-platform" "$WORK_TMP/context/bun"
+chmod -R a+rX "$WORK_TMP/context/contracts" "$WORK_TMP/context/web" "$WORK_TMP/context/pocket-web-toolchain"
 cp "$SCRIPTS_DIR/Dockerfile.release" "$WORK_TMP/context/Dockerfile"
 
 BINARY_SHA256="$(sha256sum "$WORK_TMP/context/pocket-platform" | awk '{print $1}')"
