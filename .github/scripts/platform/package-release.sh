@@ -105,13 +105,38 @@ export SOURCE_DATE_EPOCH="$SOURCE_EPOCH"
 if [[ "$PUSH_IMAGE" == "true" && -n "$IMAGE_REPO" ]]; then
   IMAGE_REPO_LOWER="${IMAGE_REPO,,}"
   TAG_URI="${IMAGE_REPO_LOWER}:sha-${SOURCE_SHA}"
-  docker buildx build \
+  printf "stage: docker buildx --load (%s)\n" "$TAG_URI" >&3
+  timeout --kill-after=15s 8m docker buildx build \
     --provenance=false \
     --sbom=false \
     --tag "$TAG_URI" \
-    --output "type=image,push=true,rewrite-timestamp=true" \
+    --load \
     --metadata-file "$METADATA_JSON" \
     "$WORK_TMP/context"
+  printf "stage: docker push (%s)\n" "$TAG_URI" >&3
+  push_ok=false
+  for attempt in 1 2 3; do
+    if timeout --kill-after=15s 6m docker push "$TAG_URI" > "$WORK_TMP/docker-push-$attempt.log" 2>&1; then
+      push_ok=true
+      break
+    fi
+    printf "warn: docker push attempt %d failed, retrying...\n" "$attempt" >&3
+    sleep 5
+  done
+  if [[ "$push_ok" != "true" ]]; then
+    tail -n 20 "$WORK_TMP"/docker-push-*.log >&3 || true
+    exit 1
+  fi
+  REPO_DIGEST="$(docker inspect --format="{{index .RepoDigests 0}}" "$TAG_URI" 2>/dev/null || true)"
+  PUSHED_DIGEST="${REPO_DIGEST##*@}"
+  if [[ "$PUSHED_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+    node -e '
+      const fs = require("node:fs");
+      const meta = fs.existsSync(process.argv[1]) ? JSON.parse(fs.readFileSync(process.argv[1], "utf8")) : {};
+      meta["containerimage.digest"] = process.argv[2];
+      fs.writeFileSync(process.argv[1], JSON.stringify(meta));
+    ' "$METADATA_JSON" "$PUSHED_DIGEST"
+  fi
   PUBLISHED_TO_REGISTRY="true"
 else
   IMAGE_REPO_LOWER="${IMAGE_REPO:-ghcr.io/pocketflutter/pocket-platform}"
