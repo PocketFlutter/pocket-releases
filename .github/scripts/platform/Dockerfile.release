@@ -1,20 +1,27 @@
 # Minimal non-root OCI image for Pocket Open Platform with staged Pocket Web SDK toolchain.
-# Built once from verified canonical pocket-platform SHA and promoted by digest.
-FROM ubuntu:24.04
+# Built once from verified canonical pocket-platform SHA with <=12 MB layers for reliable registry push.
+FROM scratch
 
-COPY ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY --chmod=0755 pocket-platform /usr/local/bin/pocket-platform
-COPY --chmod=0755 bun /usr/local/bin/bun
-COPY pocket-web-toolchain /opt/pocket-web-toolchain
+COPY rootfs /
+COPY --chown=65532:65532 --chmod=0777 empty-tmp /tmp
+COPY --chmod=0755 pocket-platform pocket-platform-entry /usr/local/bin/
+COPY bun-parts/0 /opt/bun-parts/0
+COPY bun-parts/1 /opt/bun-parts/1
+COPY bun-parts/2 /opt/bun-parts/2
+COPY bun-parts/3 /opt/bun-parts/3
+COPY pwt-core /opt/pocket-web-toolchain
+COPY pwt-nm /opt/pocket-web-toolchain/tools/compiler/node_modules
 COPY contracts/platform /srv/pocket-platform/contracts/platform
 COPY web /srv/pocket-platform/web
 
 ENV POCKET_WEB_TOOLCHAIN_DIR=/opt/pocket-web-toolchain \
-    POCKET_BUN=/usr/local/bin/bun \
+    POCKET_BUN=/tmp/pocket-bin/bun \
+    PATH=/tmp/pocket-bin:/usr/local/bin:/usr/bin:/bin \
+    LC_ALL=C.UTF-8 \
     TMPDIR=/tmp
 
 WORKDIR /srv/pocket-platform
 USER 65532:65532
 EXPOSE 8787
 
-ENTRYPOINT ["/usr/local/bin/pocket-platform", "serve"]
+ENTRYPOINT ["/usr/local/bin/pocket-platform-entry", "serve"]
