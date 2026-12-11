@@ -9,8 +9,18 @@ COPY bun-parts/0 /opt/bun-parts/0
 COPY bun-parts/1 /opt/bun-parts/1
 COPY bun-parts/2 /opt/bun-parts/2
 COPY bun-parts/3 /opt/bun-parts/3
-COPY pwt-core /opt/pocket-web-toolchain
-COPY pwt-nm /opt/pocket-web-toolchain/tools/compiler/node_modules
+COPY bun-parts/4 /opt/bun-parts/4
+COPY bun-parts/5 /opt/bun-parts/5
+COPY bun-parts/6 /opt/bun-parts/6
+COPY bun-parts/7 /opt/bun-parts/7
+COPY pwt-buckets/0 /opt/pocket-web-toolchain
+COPY pwt-buckets/1 /opt/pocket-web-toolchain
+COPY pwt-buckets/2 /opt/pocket-web-toolchain
+COPY pwt-buckets/3 /opt/pocket-web-toolchain
+COPY pwt-buckets/4 /opt/pocket-web-toolchain
+COPY pwt-buckets/5 /opt/pocket-web-toolchain
+COPY pwt-buckets/6 /opt/pocket-web-toolchain
+COPY pwt-buckets/7 /opt/pocket-web-toolchain
 COPY contracts/platform /srv/pocket-platform/contracts/platform
 COPY web /srv/pocket-platform/web
 

@@ -108,7 +108,7 @@ func ensureBun() error {
 	}
 	h := sha256.New()
 	mw := io.MultiWriter(out, h)
-	for i := 0; i < 4; i++ {
+	for i := 0; i < 8; i++ {
 		partPath := filepath.Join(bunPartsRoot, strconv.Itoa(i), "part")
 		in, pErr := os.Open(partPath)
 		if pErr != nil {
@@ -284,27 +284,26 @@ fi
 cp -R ./contracts/platform "$WORK_TMP/context/contracts/platform"
 cp -R ./dist/web "$WORK_TMP/context/web"
 
-mkdir -p "$WORK_TMP/context/pwt-core" "$WORK_TMP/context/pwt-nm"
+mkdir -p "$WORK_TMP/pwt-stage"
+for b in 0 1 2 3 4 5 6 7; do
+  mkdir -p "$WORK_TMP/context/pwt-buckets/$b"
+done
 if [[ -n "${POCKET_WEB_TOOLCHAIN_DIR:-}" && -d "$POCKET_WEB_TOOLCHAIN_DIR" ]]; then
   chmod +x "$POCKET_WEB_TOOLCHAIN_DIR/tools/bin/"* 2>/dev/null || true
   if [[ ! -d "$POCKET_WEB_TOOLCHAIN_DIR/tools/compiler/node_modules" && -f "$POCKET_WEB_TOOLCHAIN_DIR/tools/compiler/package.json" ]]; then
     run_private pwt-compiler-deps 3m bun install --ignore-scripts --cwd "$POCKET_WEB_TOOLCHAIN_DIR/tools/compiler"
   fi
-  cp -R "$POCKET_WEB_TOOLCHAIN_DIR/." "$WORK_TMP/context/pwt-core/"
-  if [[ -d "$WORK_TMP/context/pwt-core/tools/compiler/node_modules" ]]; then
-    rm -rf "$WORK_TMP/context/pwt-nm"
-    mv "$WORK_TMP/context/pwt-core/tools/compiler/node_modules" "$WORK_TMP/context/pwt-nm"
-  fi
-  if [[ -d "$WORK_TMP/context/pwt-core/tools/bin" ]]; then
-    chmod 0755 "$WORK_TMP/context/pwt-core/tools/bin/"* 2>/dev/null || true
-    strip --strip-unneeded "$WORK_TMP/context/pwt-core/tools/bin/pocketjs_bytecode" "$WORK_TMP/context/pwt-core/tools/bin/pocket_probe" 2>/dev/null || true
+  cp -R "$POCKET_WEB_TOOLCHAIN_DIR/." "$WORK_TMP/pwt-stage/"
+  if [[ -d "$WORK_TMP/pwt-stage/tools/bin" ]]; then
+    chmod 0755 "$WORK_TMP/pwt-stage/tools/bin/"* 2>/dev/null || true
+    strip --strip-unneeded "$WORK_TMP/pwt-stage/tools/bin/pocketjs_bytecode" "$WORK_TMP/pwt-stage/tools/bin/pocket_probe" 2>/dev/null || true
   fi
 fi
 
 # Assemble minimal FROM scratch rootfs (certs, /bin/sh, glibc closure of bun + toolchain ELF binaries)
 # and split bun into 4 <=10 MB compressed parts so every layer pushes reliably across GFW to CCR.
 BUN_HOST_BIN="$(command -v bun)"
-python3 - "$WORK_TMP/context" "$BUN_HOST_BIN" <<'PYROOTFS'
+python3 - "$WORK_TMP/context" "$BUN_HOST_BIN" "$WORK_TMP/pwt-stage" <<'PYROOTFS'
 import glob
 import hashlib
 import os
@@ -354,7 +353,8 @@ for base in [os.path.join(rootfs, "bin/sh"), os.path.join(rootfs, "usr/bin/env")
     if os.path.exists(base):
         elf_targets.append(base)
 
-for scan_dir in [os.path.join(ctx, "pwt-core"), os.path.join(ctx, "pwt-nm")]:
+pwt_stage = sys.argv[3]
+for scan_dir in [pwt_stage]:
     for r, _, files in os.walk(scan_dir):
         for fn in files:
             fp = os.path.join(r, fn)
@@ -418,8 +418,8 @@ with open(bun_bin, "rb") as bf:
 
 total = len(bun_bytes)
 digest = hashlib.sha256(bun_bytes).hexdigest()
-chunk = (total + 3) // 4
-for idx in range(4):
+chunk = (total + 7) // 8
+for idx in range(8):
     pdir = os.path.join(ctx, "bun-parts", str(idx))
     os.makedirs(pdir, exist_ok=True)
     part_data = bun_bytes[idx * chunk : min(total, (idx + 1) * chunk)]
@@ -431,14 +431,61 @@ for idx in range(4):
             sf.write(f"{total}\n")
         with open(os.path.join(pdir, "sha256.txt"), "w", encoding="utf-8") as hf:
             hf.write(f"{digest}\n")
+
+# Deterministically shard /opt/pocket-web-toolchain across 8 balanced <=5MB layers
+num_buckets = 8
+bucket_roots = [os.path.join(ctx, "pwt-buckets", str(i)) for i in range(num_buckets)]
+for br in bucket_roots:
+    os.makedirs(br, exist_ok=True)
+
+entries = []
+empty_dirs = []
+if os.path.isdir(pwt_stage):
+    for r, dirs, files in os.walk(pwt_stage):
+        dirs.sort()
+        files.sort()
+        rel_dir = os.path.relpath(r, pwt_stage)
+        if rel_dir != "." and not dirs and not files:
+            empty_dirs.append(rel_dir)
+        for d in list(dirs):
+            dp = os.path.join(r, d)
+            if os.path.islink(dp):
+                rel = os.path.relpath(dp, pwt_stage)
+                entries.append((0, rel, dp, True))
+                dirs.remove(d)
+        for fn in files:
+            fp = os.path.join(r, fn)
+            rel = os.path.relpath(fp, pwt_stage)
+            is_lnk = os.path.islink(fp)
+            sz = 0 if is_lnk else os.lstat(fp).st_size
+            entries.append((sz, rel, fp, is_lnk))
+
+for ed in sorted(empty_dirs):
+    os.makedirs(os.path.join(bucket_roots[0], ed), exist_ok=True)
+
+entries.sort(key=lambda x: (-x[0], x[1]))
+bucket_sizes = [0] * num_buckets
+for sz, rel, src_fp, is_lnk in entries:
+    best_idx = min(range(num_buckets), key=lambda i: (bucket_sizes[i], i))
+    dst_fp = os.path.join(bucket_roots[best_idx], rel)
+    os.makedirs(os.path.dirname(dst_fp), exist_ok=True)
+    if is_lnk:
+        if os.path.lexists(dst_fp):
+            os.unlink(dst_fp)
+        os.symlink(os.readlink(src_fp), dst_fp)
+    else:
+        st_mode = os.lstat(src_fp).st_mode & 0o777
+        os.rename(src_fp, dst_fp)
+        os.chmod(dst_fp, st_mode)
+    bucket_sizes[best_idx] += max(sz, 512)
 PYROOTFS
+rm -rf "$WORK_TMP/pwt-stage" 
 
 chmod 0755 "$WORK_TMP/context/pocket-platform" "$WORK_TMP/context/pocket-platform-entry"
 chmod 0777 "$WORK_TMP/context/empty-tmp"
-chmod -R a+rX "$WORK_TMP/context/rootfs" "$WORK_TMP/context/bun-parts" "$WORK_TMP/context/contracts" "$WORK_TMP/context/web" "$WORK_TMP/context/pwt-core" "$WORK_TMP/context/pwt-nm"
-if [[ -d "$WORK_TMP/context/pwt-core/tools/bin" ]]; then
-  chmod 0755 "$WORK_TMP/context/pwt-core/tools/bin/"* 2>/dev/null || true
-fi
+chmod -R a+rX "$WORK_TMP/context/rootfs" "$WORK_TMP/context/bun-parts" "$WORK_TMP/context/contracts" "$WORK_TMP/context/web" "$WORK_TMP/context/pwt-buckets"
+find "$WORK_TMP/context/pwt-buckets" -path "*/tools/bin/*" -type f -exec chmod 0755 {} + 2>/dev/null || true
+find "$WORK_TMP/context" -exec touch -h -d "@1796949872" {} +
 cp "$SCRIPTS_DIR/Dockerfile.release" "$WORK_TMP/context/Dockerfile"
 
 BINARY_SHA256="$(sha256sum "$WORK_TMP/context/pocket-platform" | awk '{print $1}')"
@@ -485,22 +532,10 @@ if [[ "$PUSH_IMAGE" == "true" && -n "$IMAGE_REPO" ]]; then
     exit 1
   fi
 
-  printf "stage: buildx push <=12MB layers (%s)\n" "$TAG_URI" >&3
+  printf "stage: progressive docker push <=6MB layers (%s)\n" "$TAG_URI" >&3
   push_ok=false
-  for attempt in 1 2; do
-    if timeout --kill-after=15s 4m docker buildx build \
-      --platform linux/amd64 \
-      --provenance=false \
-      --sbom=false \
-      --tag "$TAG_URI" \
-      --output "type=image,push=true,oci-mediatypes=false,compression=gzip,rewrite-timestamp=true" \
-      --metadata-file "$METADATA_JSON" \
-      "$WORK_TMP/context" > "$WORK_TMP/docker-push-$attempt.log" 2>&1; then
-      push_ok=true
-      break
-    fi
-    printf "warn: buildx push attempt %d failed, trying docker push fallback...\n" "$attempt" >&3
-    if timeout --kill-after=15s 4m docker push "$TAG_URI" >> "$WORK_TMP/docker-push-$attempt.log" 2>&1; then
+  for attempt in 1 2 3 4; do
+    if timeout --kill-after=15s 4m docker push "$TAG_URI" > "$WORK_TMP/docker-push-$attempt.log" 2>&1; then
       REPO_DIGEST="$(docker inspect --format="{{index .RepoDigests 0}}" "$TAG_URI" 2>/dev/null || true)"
       PUSHED_DIGEST="${REPO_DIGEST##*@}"
       if [[ "$PUSHED_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
@@ -509,7 +544,9 @@ if [[ "$PUSH_IMAGE" == "true" && -n "$IMAGE_REPO" ]]; then
         break
       fi
     fi
-    sleep 4
+    pushed_cnt="$(grep -cE ': (Pushed|Layer already exists)' "$WORK_TMP/docker-push-$attempt.log" 2>/dev/null || echo 0)"
+    printf "warn: docker push attempt %d incomplete (%s layers ready on CCR), resuming...\n" "$attempt" "$pushed_cnt" >&3
+    sleep 3
   done
   if [[ "$push_ok" != "true" ]]; then
     tail -n 25 "$WORK_TMP"/docker-push-*.log >&3 || true
