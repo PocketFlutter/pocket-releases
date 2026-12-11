@@ -102,6 +102,7 @@ jobs:
           trap 'echo "::error::Run host package regression tests failed" >&3' ERR
           exec >/dev/null 2>&1
           unset GITHUB_ACTIONS
+          bun install --frozen-lockfile --ignore-scripts --cwd sdk
           bun test sdk/scripts/tests/release_sdk_packages.test.ts \
             sdk/packages/pocket_diagnostics/test sdk/packages/pocket_cos/test \
             sdk/packages/pocket_cloudflare/test \
