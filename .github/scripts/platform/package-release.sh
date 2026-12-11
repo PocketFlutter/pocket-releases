@@ -461,7 +461,8 @@ CONTRACTS_SHA256="$(
 # 2. Build OCI image once, self-test container toolchain, and push <=12 MB Docker v2 layers
 METADATA_JSON="$WORK_TMP/buildx-metadata.json"
 PUBLISHED_TO_REGISTRY="false"
-export SOURCE_DATE_EPOCH="$SOURCE_EPOCH"
+# Pin deterministic layer epoch so unchanged base/toolchain/bun layers deduplicate across commits on CCR
+export SOURCE_DATE_EPOCH="${POCKET_IMAGE_LAYER_EPOCH:-1796949872}"
 
 if [[ "$PUSH_IMAGE" == "true" && -n "$IMAGE_REPO" ]]; then
   IMAGE_REPO_LOWER="${IMAGE_REPO,,}"
@@ -486,8 +487,8 @@ if [[ "$PUSH_IMAGE" == "true" && -n "$IMAGE_REPO" ]]; then
 
   printf "stage: buildx push <=12MB layers (%s)\n" "$TAG_URI" >&3
   push_ok=false
-  for attempt in 1 2 3; do
-    if timeout --kill-after=15s 5m docker buildx build \
+  for attempt in 1 2; do
+    if timeout --kill-after=15s 4m docker buildx build \
       --platform linux/amd64 \
       --provenance=false \
       --sbom=false \
@@ -499,7 +500,7 @@ if [[ "$PUSH_IMAGE" == "true" && -n "$IMAGE_REPO" ]]; then
       break
     fi
     printf "warn: buildx push attempt %d failed, trying docker push fallback...\n" "$attempt" >&3
-    if timeout --kill-after=15s 5m docker push "$TAG_URI" >> "$WORK_TMP/docker-push-$attempt.log" 2>&1; then
+    if timeout --kill-after=15s 4m docker push "$TAG_URI" >> "$WORK_TMP/docker-push-$attempt.log" 2>&1; then
       REPO_DIGEST="$(docker inspect --format="{{index .RepoDigests 0}}" "$TAG_URI" 2>/dev/null || true)"
       PUSHED_DIGEST="${REPO_DIGEST##*@}"
       if [[ "$PUSHED_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
