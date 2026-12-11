@@ -532,34 +532,23 @@ if [[ "$PUSH_IMAGE" == "true" && -n "$IMAGE_REPO" ]]; then
     exit 1
   fi
 
-  printf "stage: progressive 2-stream push <=5MB layers (%s)\n" "$TAG_URI" >&3
+  printf "stage: 2-stream buildx push <=5MB sharded layers (%s)\n" "$TAG_URI" >&3
   push_ok=false
-  if timeout --kill-after=15s 5m docker buildx build \
-    --platform linux/amd64 \
-    --provenance=false \
-    --sbom=false \
-    --tag "$TAG_URI" \
-    --output "type=image,push=true,oci-mediatypes=false,compression=gzip,rewrite-timestamp=true" \
-    --metadata-file "$METADATA_JSON" \
-    "$WORK_TMP/context" > "$WORK_TMP/docker-push-0.log" 2>&1; then
-    push_ok=true
-  fi
-  if [[ "$push_ok" != "true" ]]; then
-    for attempt in 1 2 3; do
-      if timeout --kill-after=15s 4m docker push "$TAG_URI" > "$WORK_TMP/docker-push-$attempt.log" 2>&1; then
-        REPO_DIGEST="$(docker inspect --format="{{index .RepoDigests 0}}" "$TAG_URI" 2>/dev/null || true)"
-        PUSHED_DIGEST="${REPO_DIGEST##*@}"
-        if [[ "$PUSHED_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-          printf '{"containerimage.digest":"%s"}\n' "$PUSHED_DIGEST" > "$METADATA_JSON"
-          push_ok=true
-          break
-        fi
-      fi
-      pushed_cnt="$(grep -cE ': (Pushed|Layer already exists)' "$WORK_TMP/docker-push-$attempt.log" 2>/dev/null || echo 0)"
-      printf "warn: docker push attempt %d incomplete (%s layers ready on CCR), resuming...\n" "$attempt" "$pushed_cnt" >&3
-      sleep 3
-    done
-  fi
+  for attempt in 1 2; do
+    if timeout --kill-after=15s 9m docker buildx build \
+      --platform linux/amd64 \
+      --provenance=false \
+      --sbom=false \
+      --tag "$TAG_URI" \
+      --output "type=image,push=true,oci-mediatypes=false,compression=gzip,rewrite-timestamp=true" \
+      --metadata-file "$METADATA_JSON" \
+      "$WORK_TMP/context" > "$WORK_TMP/docker-push-$attempt.log" 2>&1; then
+      push_ok=true
+      break
+    fi
+    printf "warn: buildx push attempt %d incomplete, retrying against cached CCR blobs...\n" "$attempt" >&3
+    sleep 3
+  done
   if [[ "$push_ok" != "true" ]]; then
     tail -n 25 "$WORK_TMP"/docker-push-*.log >&3 || true
     exit 1
