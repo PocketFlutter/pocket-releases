@@ -1,0 +1,534 @@
+name: Cross-Host Demo Acceptance (Web & iOS Simulator)
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact 40-hex commit SHA on PocketFlutter/Pocket main or reviewed source_branch
+        required: true
+        type: string
+      source_branch:
+        description: Optional canonical PocketFlutter/Pocket non-main branch name whose tip equals source_sha
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cross-host-demo-acceptance-${{ inputs.source_sha }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify-source:
+    name: verify-source
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: pocket-source-ci
+    outputs:
+      source_sha: ${{ steps.gate.outputs.source_sha }}
+      source_ref_label: ${{ steps.gate.outputs.source_ref_label }}
+    steps:
+      - name: Validate source inputs
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          SOURCE_BRANCH: ${{ inputs.source_branch }}
+          SOURCE_KEY_AVAILABLE: ${{ secrets.POCKET_SOURCE_SSH_KEY != '' }}
+        run: |
+          [[ "$SOURCE_KEY_AVAILABLE" == true ]] || { echo "::error::Missing POCKET_SOURCE_SSH_KEY"; exit 1; }
+          [[ "$SOURCE_SHA" =~ ^[0-9a-fA-F]{40}$ ]] || { echo "::error::Expected a 40-hex source_sha"; exit 1; }
+          if [[ -n "$SOURCE_BRANCH" ]]; then
+            case "$SOURCE_BRANCH" in
+              main|HEAD|-*|@*|refs/*|origin/*|pull/*|pr/*)
+                echo "::error::Invalid source_branch"
+                exit 1
+                ;;
+            esac
+            git check-ref-format --branch "$SOURCE_BRANCH" >/dev/null 2>&1
+            git check-ref-format "refs/remotes/origin/$SOURCE_BRANCH" >/dev/null 2>&1
+          fi
+
+      - name: Checkout private Pocket source for verification
+        uses: actions/checkout@v7
+        with:
+          repository: PocketFlutter/Pocket
+          ref: ${{ inputs.source_sha }}
+          path: pocket-source
+          ssh-key: ${{ secrets.POCKET_SOURCE_SSH_KEY }}
+          persist-credentials: false
+          show-progress: false
+          fetch-depth: 0
+
+      - name: Verify SHA and canonical branch tip
+        id: gate
+        working-directory: ${{ github.workspace }}/pocket-source
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          SOURCE_BRANCH: ${{ inputs.source_branch }}
+        run: |
+          expected="${SOURCE_SHA,,}"
+          if git symbolic-ref -q HEAD >/dev/null || [[ "$(git rev-parse --verify HEAD 2>/dev/null)" != "$expected" ]]; then
+            echo "::error::Source SHA must match detached checkout HEAD"
+            exit 1
+          fi
+          if [[ -z "$SOURCE_BRANCH" ]]; then
+            git merge-base --is-ancestor "$expected" refs/remotes/origin/main
+            ref_label="main"
+          else
+            remote_ref="refs/remotes/origin/$SOURCE_BRANCH"
+            [[ "$(git rev-parse --verify "${remote_ref}^{commit}" 2>/dev/null)" == "$expected" ]]
+            ref_label="branch:${SOURCE_BRANCH}"
+          fi
+          printf 'source_sha=%s\nsource_ref_label=%s\n' "$expected" "$ref_label" >> "$GITHUB_OUTPUT"
+
+      - name: Remove private source checkout
+        if: always()
+        run: rm -rf pocket-source
+
+  web-host-demo-acceptance:
+    name: web-host-demo-acceptance
+    needs: verify-source
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: pocket-source-ci
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: PocketFlutter/Pocket
+          ref: ${{ needs.verify-source.outputs.source_sha }}
+          path: pocket-source
+          ssh-key: ${{ secrets.POCKET_SOURCE_SSH_KEY }}
+          persist-credentials: false
+          show-progress: false
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.9
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.1
+          targets: wasm32-unknown-unknown
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y patch llvm lld
+
+      - name: Verify architecture and API docs
+        working-directory: pocket-source
+        run: |
+          python3 sdk/scripts/check_architecture.py
+          python3 sdk/scripts/check_api_docs.py
+
+      - name: Prepare SDK, Chromium, WebAssembly engine, and native binaries
+        working-directory: pocket-source/sdk
+        env:
+          POCKET_WECHAT_LLVM_AR: /usr/bin/llvm-ar
+        run: |
+          python3 scripts/prepare_upstream.py
+          bun install --frozen-lockfile --cwd .cache/pocketjs
+          npm install --ignore-scripts --legacy-peer-deps --no-audit --no-fund
+          npx playwright install --with-deps chromium
+          (cd ../demo/js && bun install --ignore-scripts)
+          (cd ../demo/js/apps/l0-runtime-bridge && bun install --ignore-scripts)
+          bun scripts/build_web_engine.ts --outdir=.pocket-build/web-engine
+          cargo build --locked --release --manifest-path native/Cargo.toml --bin pocket_probe --bin pocketjs_bytecode
+
+      - name: Run Cross-Host Unit, CLI Audit, Multi-Host Matrix, and Real Web Browser Demo E2E
+        working-directory: pocket-source/sdk
+        env:
+          POCKET_WEB_RUNTIME: ${{ github.workspace }}/pocket-source/sdk/.pocket-build/web-engine/pocket-web.js
+          POCKET_WEB_ENGINE: ${{ github.workspace }}/pocket-source/sdk/.pocket-build/web-engine/pocketjs.wasm
+          POCKET_SOURCE_BUILD: "1"
+          POCKET_COMPILER_PATH: ${{ github.workspace }}/pocket-source/sdk/.cache/pocketjs/tools/build.ts
+          POCKET_BYTECODE_BIN: ${{ github.workspace }}/pocket-source/sdk/native/target/release/pocketjs_bytecode
+          POCKET_NATIVE_PROBE: ${{ github.workspace }}/pocket-source/sdk/native/target/release/pocket_probe
+          POCKET_REQUIRE_REAL: "1"
+        run: |
+          echo "=== 1. Unit tests ==="
+          bun test packages/pocket_ui/test/host_profile.test.ts scripts/tests/host_compat_audit.test.ts editor/test/preview_host_parity.test.ts
+
+          echo "=== 2. Cross-host CLI audit on l0-runtime-bridge ==="
+          bun pocket.ts host-audit ../demo/js/apps/l0-runtime-bridge --json
+
+          echo "=== 3. Multi-host verify-page matrix (flutter-ios, flutter-android, web) ==="
+          bun pocket.ts verify-page ../demo/js/apps/l0-runtime-bridge --targets=flutter-ios,flutter-android,web --json
+
+          echo "=== 4. Real Web WASM + Playwright Chromium Demo E2E ==="
+          bun test --timeout 60000 scripts/tests/cross_host_demo_web_browser.test.ts
+
+      - name: Record summary
+        if: always()
+        run: |
+          printf -- '- **web-host-demo-acceptance**: %s\n' "${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove private source checkout
+        if: always()
+        run: rm -rf pocket-source
+
+  ios-simulator-demo-acceptance:
+    name: ios-simulator-demo-acceptance
+    needs: verify-source
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    timeout-minutes: 45
+    environment: pocket-source-ci
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: PocketFlutter/Pocket
+          ref: ${{ needs.verify-source.outputs.source_sha }}
+          path: pocket-source
+          ssh-key: ${{ secrets.POCKET_SOURCE_SSH_KEY }}
+          persist-credentials: false
+          show-progress: false
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.9
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version-file: pocket-source/.fvmrc
+          cache: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.1
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - name: Build iOS XCFramework and bytecode compiler
+        working-directory: pocket-source
+        run: |
+          exec 3>&1
+          log="$RUNNER_TEMP/ios-rust-build.log"
+          stage="init"
+          trap 'echo "::error::iOS native build failed (stage=$stage)" >&3; sed -E "s|$GITHUB_WORKSPACE|<ws>|g; s|$HOME|<home>|g" "$log" | tail -n 25 >&3 || true; rm -f "$log"' ERR
+          exec >"$log" 2>&1
+          unset GITHUB_ACTIONS
+          stage="prepare_upstream"
+          python3 sdk/scripts/prepare_upstream.py
+          bun install --frozen-lockfile --cwd sdk/.cache/pocketjs
+          stage="cargo_fetch"
+          cargo fetch --locked --manifest-path sdk/native/Cargo.toml
+          prefix_cflags="-O3 -ffile-prefix-map=$HOME=/pocket -ffile-prefix-map=$GITHUB_WORKSPACE=/pocket -fmacro-prefix-map=$HOME=/pocket -fmacro-prefix-map=$GITHUB_WORKSPACE=/pocket"
+          export CFLAGS="$prefix_cflags"
+          export CFLAGS_aarch64_apple_ios="$prefix_cflags"
+          export CFLAGS_aarch64_apple_ios_sim="$prefix_cflags"
+          export CXXFLAGS="$prefix_cflags"
+          export CXXFLAGS_aarch64_apple_ios="$prefix_cflags"
+          export CXXFLAGS_aarch64_apple_ios_sim="$prefix_cflags"
+          export CARGO_PROFILE_RELEASE_OPT_LEVEL=3
+          export CARGO_PROFILE_RELEASE_LTO=false
+          export RUSTFLAGS="-C embed-bitcode=no --remap-path-prefix=$HOME=/pocket --remap-path-prefix=$GITHUB_WORKSPACE=/pocket"
+          stage="build_ios_xcframework"
+          bash sdk/scripts/build_native.sh ios
+          stage="build_bytecode_compiler"
+          cargo build --locked --release --manifest-path sdk/native/Cargo.toml --bin pocketjs_bytecode
+          rm -f "$log"
+          echo "Built PocketFlutter.xcframework and pocketjs_bytecode" >&3
+
+      - name: Rebuild l0-runtime-bridge guest bundle for simulator
+        working-directory: pocket-source
+        run: |
+          exec 3>&1
+          log="$RUNNER_TEMP/demo-guest-build.log"
+          trap 'echo "::error::l0-runtime-bridge guest rebuild failed" >&3; tail -n 25 "$log" >&3 || true; rm -f "$log"' ERR
+          exec >"$log" 2>&1
+          unset GITHUB_ACTIONS
+          (cd sdk && npm install --ignore-scripts --legacy-peer-deps --no-audit --no-fund)
+          (cd demo/js && bun install --ignore-scripts)
+          (cd demo/js/apps/l0-runtime-bridge && bun install --ignore-scripts)
+          (
+            cd demo/js/apps/l0-runtime-bridge &&
+            POCKET_SOURCE_BUILD=1 \
+            POCKET_COMPILER_PATH="$GITHUB_WORKSPACE/pocket-source/sdk/.cache/pocketjs/tools/build.ts" \
+            POCKET_BYTECODE_BIN="$GITHUB_WORKSPACE/pocket-source/sdk/native/target/release/pocketjs_bytecode" \
+            bun "$GITHUB_WORKSPACE/pocket-source/sdk/scripts/build_guest.ts" \
+              --project-root="$GITHUB_WORKSPACE/pocket-source/demo/js/apps/l0-runtime-bridge" \
+              --copy-assets-to="$GITHUB_WORKSPACE/pocket-source/demo/assets/apps/l0-runtime-bridge"
+          )
+          rm -f "$log"
+          echo "Rebuilt l0-runtime-bridge Demo guest assets cleanly" >&3
+
+      - name: Boot Apple Silicon iOS Simulator and run cross_host_demo_simulator_test
+        working-directory: pocket-source/demo
+        run: |
+          exec 3>&1
+          log="$RUNNER_TEMP/ios-sim-test.log"
+          stage="init"
+          trap 'echo "::error::iOS Simulator cross-host demo acceptance failed (stage=$stage)" >&3; sed -E "s|$GITHUB_WORKSPACE|<ws>|g; s|$HOME|<home>|g" "$log" | tail -n 45 >&3 || true; rm -f "$log"' ERR
+          exec >"$log" 2>&1
+          unset GITHUB_ACTIONS
+
+          stage="strip_proprietary_live2d_dev_dep"
+          python3 - pubspec.yaml <<'PY'
+          import sys
+          p = sys.argv[1]
+          lines = open(p, encoding="utf-8").read().splitlines(True)
+          out = []
+          skip = False
+          for line in lines:
+              if line.startswith("  pocket_live2d:"):
+                  skip = True
+                  continue
+              if skip and line.startswith("    path:"):
+                  skip = False
+                  continue
+              skip = False
+              out.append(line)
+          open(p, "w", encoding="utf-8").writelines(out)
+          PY
+
+          stage="pick_simulator"
+          sim_udid="$(python3 - <<'PY'
+          import json, subprocess
+          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
+          best = None
+          for runtime, devices in sorted(data.get("devices", {}).items(), reverse=True):
+              if "iOS" not in runtime:
+                  continue
+              for d in devices:
+                  if not d.get("isAvailable"):
+                      continue
+                  if "iPhone" in d.get("name", ""):
+                      print(d["udid"])
+                      raise SystemExit(0)
+                  if best is None:
+                      best = d["udid"]
+          if best:
+              print(best)
+          else:
+              raise SystemExit(1)
+          PY
+          )"
+          test -n "$sim_udid"
+          echo "Selected iOS Simulator UDID=$sim_udid" >&3
+
+          stage="flutter_pub_get"
+          flutter pub get
+
+          stage="boot_simulator"
+          echo "Stage: shutting down stale simulators and booting $sim_udid" >&3
+          xcrun simctl shutdown all || true
+          xcrun simctl boot "$sim_udid" || true
+          perl -e 'alarm shift; exec @ARGV' 180 xcrun simctl bootstatus "$sim_udid" -b
+          open -a Simulator --args -CurrentDeviceUDID "$sim_udid" || true
+          sleep 5
+          echo "Stage: simulator booted" >&3
+
+          stage="flutter_integration_test"
+          echo "Stage: running cross_host_demo_simulator_test (attempt 1)" >&3
+
+          run_sim_test() {
+            local timeout_sec="$1"
+            local extra_arg="$2"
+            local rc=0
+            : > "$RUNNER_TEMP/ios-sim-verbose.log"
+            python3 -u - "$timeout_sec" "$sim_udid" "${extra_arg}" <<'PY' >&3 || rc=$?
+          import glob, os, re, selectors, signal, subprocess, sys, time
+
+          timeout_sec = int(sys.argv[1])
+          sim_udid = sys.argv[2]
+          extra_arg = sys.argv[3]
+          ws = os.environ.get("GITHUB_WORKSPACE", "")
+          hm = os.environ.get("HOME", "")
+          log_path = os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "ios-sim-verbose.log")
+          pat = re.compile(
+              r"00:|Xcode build|simctl|Installing|Launching|VM Service|Observatory|"
+              r"Runner\.app|All tests passed|Some tests failed|Error|ERROR|Exception|EXCEPTION|"
+              r"Failed|FAILED|TimeoutException|Test failed"
+          )
+
+          cmd = [
+              "flutter",
+              "test",
+              "--no-pub",
+              *([extra_arg] if extra_arg else []),
+              "--timeout",
+              "150s",
+              "--reporter",
+              "expanded",
+              "-v",
+              "integration_test/cross_host_demo_simulator_test.dart",
+              "-d",
+              sim_udid,
+          ]
+
+          proc = subprocess.Popen(
+              cmd,
+              stdout=subprocess.PIPE,
+              stderr=subprocess.STDOUT,
+              bufsize=0,
+              start_new_session=True,
+          )
+          sel = selectors.DefaultSelector()
+          sel.register(proc.stdout, selectors.EVENT_READ)
+
+          def sanitize(text: str) -> str:
+              if ws:
+                  text = text.replace(ws, "<ws>")
+              if hm:
+                  text = text.replace(hm, "<home>")
+              return text
+
+          def dump_hang_diagnostics(reason: str) -> None:
+              sys.stdout.write(f"[watchdog] {reason}\n")
+              sys.stdout.flush()
+              try:
+                  lc = subprocess.run(
+                      ["xcrun", "simctl", "spawn", sim_udid, "launchctl", "list"],
+                      capture_output=True,
+                      text=True,
+                      timeout=15,
+                  )
+                  matches = [line for line in lc.stdout.splitlines() if "pockethost" in line.lower() or "runner" in line.lower()]
+                  if matches:
+                      sys.stdout.write("[watchdog] simctl launchctl:\n" + sanitize("\n".join(matches)) + "\n")
+              except Exception as exc:
+                  sys.stdout.write(f"[watchdog] launchctl check error: {exc}\n")
+              try:
+                  reports = sorted(
+                      glob.glob(os.path.expanduser("~/Library/Logs/DiagnosticReports/*Runner*")),
+                      key=os.path.getmtime,
+                      reverse=True,
+                  )
+                  if reports:
+                      with open(reports[0], encoding="utf-8", errors="replace") as rf:
+                          head = "".join(rf.readlines()[:30])
+                      sys.stdout.write("[watchdog] latest Runner DiagnosticReport header:\n" + sanitize(head) + "\n")
+              except Exception as exc:
+                  sys.stdout.write(f"[watchdog] DiagnosticReports check error: {exc}\n")
+              sys.stdout.flush()
+
+          start = time.monotonic()
+          deadline = start + timeout_sec
+          vm_wait_since = None
+          exc_tail = 0
+          timed_out = False
+          buf = b""
+
+          with open(log_path, "w", encoding="utf-8", errors="replace") as lf:
+              while True:
+                  events = sel.select(timeout=1.0)
+                  if events:
+                      chunk = os.read(proc.stdout.fileno(), 4096)
+                      if not chunk:
+                          break
+                      buf += chunk
+                      while b"\n" in buf:
+                          raw_line, buf = buf.split(b"\n", 1)
+                          line = sanitize(raw_line.decode("utf-8", errors="replace") + "\n")
+                          lf.write(line)
+                          lf.flush()
+                          if "EXCEPTION CAUGHT BY FLUTTER TEST FRAMEWORK" in line or "The following " in line:
+                              exc_tail = 35
+                          if exc_tail > 0:
+                              sys.stdout.write(line)
+                              sys.stdout.flush()
+                              exc_tail -= 1
+                          elif pat.search(line):
+                              sys.stdout.write(line)
+                              sys.stdout.flush()
+                          if "Waiting for VM Service port to be available" in line:
+                              if vm_wait_since is None:
+                                  vm_wait_since = time.monotonic()
+                          elif "VM Service URL on device" in line:
+                              vm_wait_since = None
+                  now = time.monotonic()
+                  if vm_wait_since is not None and (now - vm_wait_since) >= 90:
+                      dump_hang_diagnostics("stuck waiting for VM Service port (>90s)")
+                      timed_out = True
+                      break
+                  if now >= deadline:
+                      dump_hang_diagnostics(f"overall timeout ({timeout_sec}s) reached")
+                      timed_out = True
+                      break
+              if buf:
+                  line = sanitize(buf.decode("utf-8", errors="replace"))
+                  lf.write(line)
+                  lf.flush()
+                  if pat.search(line):
+                      sys.stdout.write(line)
+                      sys.stdout.flush()
+
+          if timed_out:
+              try:
+                  subprocess.run(
+                      ["xcrun", "simctl", "terminate", sim_udid, "com.example.pocketHost"],
+                      timeout=15,
+                      capture_output=True,
+                  )
+              except Exception:
+                  pass
+              try:
+                  os.killpg(proc.pid, signal.SIGKILL)
+              except ProcessLookupError:
+                  pass
+              try:
+                  proc.wait(timeout=10)
+              except Exception:
+                  pass
+              sys.exit(142)
+
+          sys.exit(proc.wait())
+          PY
+            return "$rc"
+          }
+
+          test_status=0
+          run_sim_test 900 "" || test_status=$?
+          for attempt in 2 3; do
+            if [[ "$test_status" != 142 ]]; then
+              break
+            fi
+            echo "Stage: attempt $((attempt - 1)) timed out (exit=142); rebooting $sim_udid for clean incremental retry (attempt $attempt)" >&3
+            tail -n 30 "$RUNNER_TEMP/ios-sim-verbose.log" >&3 || true
+            retry_arg=""
+            if [[ -d "build/ios/iphonesimulator/Runner.app" ]] && flutter test --help 2>&1 | grep -q -- '--use-application-binary'; then
+              retry_arg="--use-application-binary=build/ios/iphonesimulator/Runner.app"
+            fi
+            xcrun simctl terminate "$sim_udid" com.example.pocketHost || true
+            xcrun simctl uninstall "$sim_udid" com.example.pocketHost || true
+            xcrun simctl shutdown "$sim_udid" || true
+            xcrun simctl boot "$sim_udid" || true
+            perl -e 'alarm shift; exec @ARGV' 180 xcrun simctl bootstatus "$sim_udid" -b
+            sleep 3
+            test_status=0
+            run_sim_test 300 "$retry_arg" || test_status=$?
+          done
+          echo "Stage: cross_host_demo_simulator_test exited $test_status" >&3
+          if [[ "$test_status" != 0 ]]; then
+            echo "Last 40 redacted lines from simulator run:" >&3
+            tail -n 40 "$RUNNER_TEMP/ios-sim-verbose.log" >&3 || true
+            rm -f "$log" "$RUNNER_TEMP/ios-sim-verbose.log" /tmp/ios-sim-test.jsonl
+            echo "::error::iOS Simulator cross_host_demo_simulator_test failed (exit=$test_status)" >&3
+            exit "$test_status"
+          fi
+          rm -f "$log" "$RUNNER_TEMP/ios-sim-verbose.log" /tmp/ios-sim-test.jsonl
+
+      - name: Record summary
+        if: always()
+        run: |
+          printf -- '- **ios-simulator-demo-acceptance**: %s\n' "${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove private source checkout
+        if: always()
+        run: rm -rf pocket-source /tmp/ios-sim-test.jsonl "$RUNNER_TEMP/ios-sim-verbose.log" "$RUNNER_TEMP/ios-sim-test.log"
