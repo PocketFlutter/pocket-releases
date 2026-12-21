@@ -371,7 +371,13 @@ jobs:
           sudo sysctl -w kernel.core_pattern=/tmp/pocket-native-asan-core.%p
           for attempt in $(seq 1 20); do
             echo "Native AddressSanitizer ${attempt}/20"
-            timeout --signal=ABRT --kill-after=5s 120s cargo test --locked --manifest-path sdk/native/Cargo.toml --target x86_64-unknown-linux-gnu --lib
+            if ! timeout --signal=ABRT --kill-after=5s 120s cargo test --locked --manifest-path sdk/native/Cargo.toml --target x86_64-unknown-linux-gnu --lib > /tmp/pocket-native-asan.log 2>&1; then
+              # stdout is /dev/null in this step; show which test failed on fd 3.
+              echo "Native AddressSanitizer attempt ${attempt}/20 failed:" >&3
+              grep -E '^test .* FAILED$|^---- |panicked at|^failures:|ERROR: AddressSanitizer|^SUMMARY: AddressSanitizer|^test result:' /tmp/pocket-native-asan.log | head -n 60 >&3 || true
+              echo "::error::Diagnose native memory safety with AddressSanitizer failed on attempt ${attempt}/20" >&3
+              exit 1
+            fi
           done
 
       - name: Test native host and worker runtime
@@ -388,7 +394,10 @@ jobs:
           for attempt in $(seq 1 20); do
             echo "Native parallel teardown stress ${attempt}/20"
             if ! timeout --signal=ABRT --kill-after=5s 60s cargo test --locked --manifest-path sdk/native/Cargo.toml --lib > /tmp/pocket-native-stress.log 2>&1; then
-              cat /tmp/pocket-native-stress.log
+              # stdout is /dev/null in this step; show which test failed on fd 3.
+              echo "Native parallel teardown stress attempt ${attempt}/20 failed:" >&3
+              grep -E '^test .* FAILED$|^---- |panicked at|^failures:|^test result:' /tmp/pocket-native-stress.log | head -n 60 >&3 || true
+              echo "::error::Native parallel teardown stress failed on attempt ${attempt}/20" >&3
               exit 1
             fi
           done
@@ -674,6 +683,7 @@ jobs:
           bun install --ignore-scripts
 
       - name: Build native probe and bytecode compiler
+        id: native_tools
         working-directory: pocket-source
         run: |
           exec 3>&1
@@ -752,9 +762,11 @@ jobs:
           bun test scripts/tests/build_guest_open_sdk.test.ts
           bun test scripts/tests/package_registry.test.ts -t "official SDK packages deterministically"
 
+      # Sources without the lane runner keep the fixed suite list below.
       - name: Run SDK JS package and toolchain suites
+        if: ${{ hashFiles('pocket-source/sdk/scripts/dev_harness/ci_lane.sh') == '' }}
         working-directory: pocket-source/sdk
-        env:
+        env: &js_suite_env
           POCKET_WEB_RUNTIME: ${{ github.workspace }}/pocket-source/sdk/.pocket-build/web-engine/pocket-web.js
           POCKET_WEB_ENGINE: ${{ github.workspace }}/pocket-source/sdk/.pocket-build/web-engine/pocketjs.wasm
           POCKET_SOURCE_BUILD: "1"
@@ -804,21 +816,79 @@ jobs:
           fi
           rm -f "$log_file"
 
-      - name: Run Showcase guest compilation, ablation, and native probe suites
+      # Lane runs: every tracked JS test file belongs to one lane in
+      # sdk/scripts/dev_harness/test_lanes.mjs, so a new suite cannot be left out.
+      # Each lane runs even when an earlier lane failed, so one failure does not
+      # hide the rest.
+      - name: Run SDK package suites (lane sdk-packages)
+        if: ${{ !cancelled() && steps.native_tools.outcome == 'success' && hashFiles('pocket-source/sdk/scripts/dev_harness/ci_lane.sh') != '' }}
         working-directory: pocket-source
-        env:
-          POCKET_WEB_RUNTIME: ${{ github.workspace }}/pocket-source/sdk/.pocket-build/web-engine/pocket-web.js
-          POCKET_WEB_ENGINE: ${{ github.workspace }}/pocket-source/sdk/.pocket-build/web-engine/pocketjs.wasm
-          POCKET_SOURCE_BUILD: "1"
-          POCKET_BYTECODE_BIN: ${{ github.workspace }}/pocket-source/sdk/native/target/release/pocketjs_bytecode
-          POCKET_NATIVE_PROBE: ${{ github.workspace }}/pocket-source/sdk/native/target/release/pocket_probe
-          POCKET_REQUIRE_REAL: "1"
+        env: *js_suite_env
+        run: |
+          unset GITHUB_ACTIONS
+          bash sdk/scripts/dev_harness/ci_lane.sh sdk-packages
+
+      - name: Run SDK toolchain suites (lane sdk-toolchain)
+        if: ${{ !cancelled() && steps.native_tools.outcome == 'success' && hashFiles('pocket-source/sdk/scripts/dev_harness/ci_lane.sh') != '' }}
+        working-directory: pocket-source
+        env: *js_suite_env
+        run: |
+          unset GITHUB_ACTIONS
+          bash sdk/scripts/dev_harness/ci_lane.sh sdk-toolchain
+
+      - name: Run Studio editor suites (lane sdk-editor, Bun 1.4.4)
+        if: ${{ !cancelled() && steps.native_tools.outcome == 'success' && hashFiles('pocket-source/sdk/scripts/dev_harness/ci_lane.sh') != '' }}
+        working-directory: pocket-source
+        env: *js_suite_env
+        run: |
+          unset GITHUB_ACTIONS
+          bash sdk/scripts/dev_harness/ci_lane.sh sdk-editor
+
+      - name: Run Showcase guest compilation, ablation, and native probe suites
+        if: ${{ !cancelled() && steps.native_tools.outcome == 'success' }}
+        working-directory: pocket-source
+        env: *js_suite_env
         run: |
           exec 3>&1
           trap 'echo "::error::Run Showcase guest compilation, ablation, and native probe suites failed" >&3' ERR
           exec >/dev/null 2>&1
           unset GITHUB_ACTIONS
           bash demo/js/scripts/test_guest.sh
+
+      - name: Run remaining Showcase suites (lane demo-guest)
+        if: ${{ !cancelled() && steps.native_tools.outcome == 'success' && hashFiles('pocket-source/sdk/scripts/dev_harness/ci_lane.sh') != '' }}
+        working-directory: pocket-source
+        env: *js_suite_env
+        run: |
+          unset GITHUB_ACTIONS
+          bash sdk/scripts/dev_harness/ci_lane.sh demo-guest --skip-referenced-by scripts/test_guest.sh
+
+      - name: Install Studio guest JS dependencies
+        id: studio_deps
+        if: ${{ !cancelled() && steps.native_tools.outcome == 'success' && hashFiles('pocket-source/sdk/scripts/dev_harness/ci_lane.sh') != '' }}
+        working-directory: pocket-source/studio/js
+        run: |
+          exec 3>&1
+          trap 'echo "::error::Install Studio guest JS dependencies failed" >&3' ERR
+          exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
+          bun install --ignore-scripts
+
+      - name: Run Studio guest build and suites (lane studio-guest)
+        if: ${{ !cancelled() && steps.studio_deps.outcome == 'success' }}
+        working-directory: pocket-source
+        env: *js_suite_env
+        run: |
+          unset GITHUB_ACTIONS
+          status=0
+          bash studio/js/scripts/test_guest.sh >/tmp/studio-guest.log 2>&1 || status=$?
+          if [[ "$status" -ne 0 ]]; then
+            grep -E '^test_guest:|^\((fail|timeout)\)|^[[:space:]]*(error|Error):' /tmp/studio-guest.log | head -n 60 || true
+            echo "::error::Studio guest build and suites failed (studio/js/scripts/test_guest.sh exit ${status})"
+          fi
+          rm -f /tmp/studio-guest.log
+          bash sdk/scripts/dev_harness/ci_lane.sh studio-guest --skip-referenced-by scripts/test_guest.sh || status=1
+          exit "$status"
 
       - *write_safe_summary
 
