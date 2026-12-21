@@ -451,6 +451,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           try {
+            $drive = 'P:'
+            if (Get-PSDrive -Name 'P' -ErrorAction SilentlyContinue) { throw 'drive already in use' }
             $root = Join-Path ([IO.Path]::GetPathRoot($env:GITHUB_WORKSPACE)) 'pocket-sdk-ci'
             New-Item -ItemType Directory -Path $root | Out-Null
             "POCKET_WINDOWS_BUILD_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
@@ -458,6 +460,9 @@ jobs:
               New-Item -ItemType Directory -Path (Join-Path $root $directory) | Out-Null
             }
             Move-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'pocket-source') -Destination (Join-Path $root 'src')
+            & subst.exe $drive $root *> $null
+            if ($LASTEXITCODE -ne 0) { throw 'drive mapping failed' }
+            "POCKET_WINDOWS_BUILD_DRIVE=$drive" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           } catch {
             throw 'Could not prepare the neutral Windows build directory'
           }
@@ -474,7 +479,7 @@ jobs:
           trap 'echo "::error::Desktop runtime preparation failed at stage=$stage" >&3' ERR
           exec >/dev/null 2>&1
           if [[ "$RUNNER_OS" == Windows ]]; then
-            build_root="$(cygpath -u "$POCKET_WINDOWS_BUILD_ROOT")"
+            build_root="$(cygpath -u "$POCKET_WINDOWS_BUILD_DRIVE/")"
             cd "$build_root/src/sdk"
             export CARGO_HOME="$(cygpath -w "$build_root/cargo")"
             export BUN_INSTALL_CACHE_DIR="$(cygpath -w "$build_root/bun-cache")"
@@ -539,13 +544,35 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $stage = 'build'
           try {
-            Set-Location -LiteralPath (Join-Path $env:POCKET_WINDOWS_BUILD_ROOT 'src')
-            $env:CARGO_HOME = Join-Path $env:POCKET_WINDOWS_BUILD_ROOT 'cargo'
-            $env:TEMP = Join-Path $env:POCKET_WINDOWS_BUILD_ROOT 'temp'
+            $driveRoot = $env:POCKET_WINDOWS_BUILD_DRIVE + '\'
+            Set-Location -LiteralPath (Join-Path $driveRoot 'src')
+            $env:CARGO_HOME = Join-Path $driveRoot 'cargo'
+            $env:TEMP = Join-Path $driveRoot 'temp'
             $env:TMP = $env:TEMP
             $env:CARGO_NET_OFFLINE = 'true'
-            $env:RUSTFLAGS = "--remap-path-prefix=$env:POCKET_WINDOWS_BUILD_ROOT=/pocket --remap-path-prefix=$HOME=/pocket -C link-arg=/PDBALTPATH:pocket_flutter.pdb"
-            $env:CL = '/pathmap:"{0}"=/pocket /pathmap:"{1}"=/pocket' -f $env:POCKET_WINDOWS_BUILD_ROOT, $HOME
+            # Keep filesystem paths neutral even if a tool resolves the drive mapping.
+            # Include verbatim and forward-slash spellings used by Windows toolchains.
+            $remaps = [ordered]@{
+              $env:POCKET_WINDOWS_BUILD_ROOT = '/pocket'
+              $HOME = '/home'
+              (Join-Path $driveRoot 'src') = '/pocket/src'
+              $env:CARGO_HOME = '/pocket/cargo'
+              $env:TEMP = '/pocket/temp'
+            }
+            $rustRemaps = foreach ($mapping in $remaps.GetEnumerator()) {
+              foreach ($prefix in @($mapping.Key, ('\\?\' + $mapping.Key), $mapping.Key.Replace('\', '/'))) {
+                "--remap-path-prefix=$prefix=$($mapping.Value)"
+              }
+            }
+            # Keep RUSTFLAGS so the SDK Windows script still adds static-CRT/strip options.
+            $env:RUSTFLAGS = ($rustRemaps -join ' ') + ' -C link-arg=/PDBALTPATH:pocket_flutter.pdb'
+            $clRemaps = foreach ($mapping in $remaps.GetEnumerator()) {
+              foreach ($prefix in @($mapping.Key, ('\\?\' + $mapping.Key), $mapping.Key.Replace('\', '/'))) {
+                '/pathmap:"{0}"={1}' -f $prefix, $mapping.Value
+              }
+            }
+            $env:CL = '/experimental:deterministic ' + ($clRemaps -join ' ')
+            if ($env:CL.Length -gt 1024) { throw 'CL environment limit' }
             & ./sdk/scripts/build_native_windows.ps1 -SkipPrepare *> $null
             $stage = 'architecture'
             if (!(Test-Path -LiteralPath $env:LIBRARY -PathType Leaf) -or (Get-Item -LiteralPath $env:LIBRARY).Length -eq 0) {
@@ -612,8 +639,20 @@ jobs:
         if: always() && runner.os == 'Windows'
         shell: pwsh
         run: |
-          if ($env:POCKET_WINDOWS_BUILD_ROOT -and (Test-Path -LiteralPath $env:POCKET_WINDOWS_BUILD_ROOT)) {
-            Remove-Item -LiteralPath $env:POCKET_WINDOWS_BUILD_ROOT -Recurse -Force
+          $ErrorActionPreference = 'Stop'
+          try {
+            try {
+              if ($env:POCKET_WINDOWS_BUILD_DRIVE) {
+                & subst.exe $env:POCKET_WINDOWS_BUILD_DRIVE /D *> $null
+                if ($LASTEXITCODE -ne 0) { throw 'drive removal failed' }
+              }
+            } finally {
+              if ($env:POCKET_WINDOWS_BUILD_ROOT -and (Test-Path -LiteralPath $env:POCKET_WINDOWS_BUILD_ROOT)) {
+                Remove-Item -LiteralPath $env:POCKET_WINDOWS_BUILD_ROOT -Recurse -Force
+              }
+            }
+          } catch {
+            throw 'Could not clean up the neutral Windows build directory or drive mapping'
           }
 
       - name: Remove private source checkout and staged library
