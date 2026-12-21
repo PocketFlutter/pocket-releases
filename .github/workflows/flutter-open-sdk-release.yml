@@ -92,9 +92,10 @@ jobs:
           PUBLISH_RELEASE: ${{ inputs.publish_release }}
         run: |
           exec 3>&1
-          log_file="$RUNNER_TEMP/validate-source.log"
-          trap 'rc=$?; if [[ $rc -ne 0 && -f "$log_file" ]]; then sed -E "s|$GITHUB_WORKSPACE|<workspace>|g; s|/Volumes/ORICO|<redacted>|g" "$log_file" | tail -n 30 >&3 || true; fi; rm -f "$log_file"; echo "::error::Flutter Open-SDK source validation failed" >&3' ERR
-          exec >"$log_file" 2>&1
+          stage=version
+          trap 'echo "::error::Flutter Open-SDK source validation failed at stage=$stage" >&3' ERR
+          exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
           version="$(node --input-type=module -e '
             import { readFileSync } from "node:fs";
             import { SDK_VERSION } from "./sdk/scripts/prebuilt_tools.mjs";
@@ -103,16 +104,28 @@ jobs:
             process.stdout.write(version);
           ')"
           tag="flutter-sdk-v$version"
+          stage=release-tag
           if [[ "$PUBLISH_RELEASE" == true ]]; then
             matching_refs="$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag" --jq '.[].ref')"
             if grep -Fxq "refs/tags/$tag" <<<"$matching_refs" || gh release view "$tag" >/dev/null 2>&1; then
-              echo "::error::Tag or release $tag already exists" >&3
-              exit 1
+              false
             fi
           fi
+          stage=release-notes
+          node sdk/scripts/release_notes.mjs --check
+          stage=api-docs
+          python3 sdk/scripts/check_api_docs.py
+          stage=architecture
+          python3 sdk/scripts/check_architecture.py
+          stage=toolchain-tests
+          bun test --timeout 60000 \
+            sdk/scripts/tests/export_flutter_sdk.test.ts \
+            sdk/scripts/tests/package_toolchain.test.ts \
+            sdk/scripts/tests/prebuilt_tools.test.ts \
+            sdk/scripts/tests/export_web_sdk.test.ts \
+            sdk/scripts/tests/install_studio.test.ts \
+            sdk/scripts/tests/release_notes.test.ts
           printf 'version=%s\ntag=%s\n' "$version" "$tag" >> "$GITHUB_OUTPUT"
-          bun test --timeout 60000 sdk/scripts/tests/export_flutter_sdk.test.ts
-          rm -f "$log_file"
           printf 'Validated Flutter Open-SDK source for %s\n' "$version" >&3
 
       - name: Remove private source checkout
@@ -154,7 +167,7 @@ jobs:
           exec 3>&1
           log_file="$RUNNER_TEMP/android-build.log"
           stage="init"
-          trap 'rc=$?; echo "::error::Android build failed at stage=$stage" >&3; if [[ -f "$log_file" ]]; then sed -E "s|$GITHUB_WORKSPACE|<ws>|g; s|$HOME|<home>|g; s|PocketFlutter/Pocket|<private-repo>|g" "$log_file" | tail -n 20 >&3 || true; fi; rm -f "$log_file"' ERR
+          trap 'rc=$?; echo "::error::Android build failed at stage=$stage" >&3; rm -f "$log_file"' ERR
           exec >"$log_file" 2>&1
           stage="apt"
           sudo apt-get update
@@ -196,7 +209,6 @@ jobs:
           stage="verify_strings"
           if strings -a "$so_path" | grep -E -q "$GITHUB_WORKSPACE|pocket-source|/home/runner"; then
             echo "::error::libpocket_flutter.so contains remapped-out host workspace path strings" >&3
-            strings -a "$so_path" | grep -E "$GITHUB_WORKSPACE|pocket-source|/home/runner" | head -n 5 | sed -E "s|$GITHUB_WORKSPACE|<ws>|g; s|$HOME|<home>|g" >&3 || true
             exit 1
           fi
           rm -f "$RUNNER_TEMP/android-syms.txt" "$log_file"
@@ -248,7 +260,7 @@ jobs:
           exec 3>&1
           log_file="$RUNNER_TEMP/apple-build.log"
           stage="init"
-          trap 'rc=$?; echo "::error::Apple build failed at stage=$stage" >&3; if [[ -f "$log_file" ]]; then sed -E "s|$GITHUB_WORKSPACE|<ws>|g; s|$HOME|<home>|g; s|/Users/runner|<home>|g; s|PocketFlutter/Pocket|<private-repo>|g" "$log_file" | tail -n 20 >&3 || true; fi; rm -f "$log_file"' ERR
+          trap 'rc=$?; echo "::error::Apple build failed at stage=$stage" >&3; rm -f "$log_file"' ERR
           exec >"$log_file" 2>&1
           stage="prepare_upstream"
           python3 sdk/scripts/prepare_upstream.py
@@ -289,7 +301,6 @@ jobs:
             stage="verify_strings"
             if strings -a "$archive" | grep -E -q "$GITHUB_WORKSPACE|pocket-source|/Users/runner"; then
               echo "::error::$archive contains workspace path strings" >&3
-              strings -a "$archive" | grep -E "$GITHUB_WORKSPACE|pocket-source|/Users/runner" | head -n 5 | sed -E "s|$GITHUB_WORKSPACE|<ws>|g; s|$HOME|<home>|g; s|/Users/runner|<home>|g" >&3 || true
               exit 1
             fi
           done
@@ -354,7 +365,7 @@ jobs:
         run: |
           exec 3>&1
           log_file="$RUNNER_TEMP/ohos-release-build.log"
-          trap 'echo "::error::OHOS Open-SDK native build failed" >&3; if [[ -f "$log_file" ]]; then sed -E "s|$GITHUB_WORKSPACE|<ws>|g; s|$HOME|<home>|g; s|PocketFlutter/Pocket|<private-repo>|g" "$log_file" | tail -n 20 >&3 || true; fi; rm -f "$log_file"' ERR
+          trap 'echo "::error::OHOS Open-SDK native build failed" >&3; rm -f "$log_file"' ERR
           exec >"$log_file" 2>&1
           sudo apt-get update
           sudo apt-get install -y binutils clang libclang-dev llvm llvm-dev patch unzip curl
@@ -415,6 +426,7 @@ jobs:
           path: pocket-source
           ssh-key: ${{ secrets.POCKET_SOURCE_SSH_KEY }}
           persist-credentials: false
+          fetch-depth: ${{ runner.os == 'Linux' && needs.validate-source.outputs.version == '0.1.50' && '0' || '1' }}
 
       - uses: actions/setup-node@v7
         with:
@@ -635,6 +647,41 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      - name: Package the one-time Linux x64 tools supplement for Web SDK 0.1.49
+        if: runner.os == 'Linux' && needs.validate-source.outputs.version == '0.1.50'
+        working-directory: pocket-source
+        run: |
+          exec 3>&1
+          stage=compare-source
+          trap 'echo "::error::Linux tools supplement failed at stage=$stage" >&3' ERR
+          exec >/dev/null 2>&1
+          baseline=835fea424b75c37e2c779a03de9db3535a5e0e2e
+          git cat-file -e "$baseline^{commit}"
+          git merge-base --is-ancestor "$baseline" HEAD
+          git diff --quiet "$baseline" HEAD -- sdk/native sdk/scripts/package_toolchain.ts sdk/scripts/prepare_upstream.py sdk/scripts/prepare_upstream_lib sdk/scripts/build_native.sh
+          stage=package
+          stage_dir="$RUNNER_TEMP/pocket-linux-tools-supplement"
+          mkdir -p "$stage_dir"
+          bun sdk/scripts/package_toolchain.ts --version=0.1.49 --out="$stage_dir/package"
+          for tool in pocket_probe pocketjs_bytecode; do
+            strings -a "$stage_dir/package/bin/$tool" | grep -F -e "$GITHUB_WORKSPACE" -e "$HOME" > "$stage_dir/path-hits" || [[ "$?" == 1 ]]
+            test ! -s "$stage_dir/path-hits"
+          done
+          tar -C "$stage_dir" -czf "$stage_dir/pocket-tools-linux-x64-0.1.49.tgz" package
+          printf 'Packaged the Linux x64 tools supplement\n' >&3
+
+      - uses: actions/upload-artifact@v7
+        if: runner.os == 'Linux' && needs.validate-source.outputs.version == '0.1.50'
+        with:
+          name: pocket-flutter-linux-tools-supplement
+          path: ${{ runner.temp }}/pocket-linux-tools-supplement/pocket-tools-linux-x64-0.1.49.tgz
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Remove Linux tools supplement staging
+        if: always() && runner.os == 'Linux' && needs.validate-source.outputs.version == '0.1.50'
+        run: rm -rf "$RUNNER_TEMP/pocket-linux-tools-supplement"
+
       - name: Remove the Windows build directory
         if: always() && runner.os == 'Windows'
         shell: pwsh
@@ -710,6 +757,48 @@ jobs:
           name: pocket-flutter-ohos-arm64
           path: native-artifacts/ohos
 
+      - uses: actions/download-artifact@v8
+        if: needs.validate-source.outputs.version == '0.1.50'
+        with:
+          name: pocket-flutter-linux-tools-supplement
+          path: native-artifacts/linux-tools
+
+      - uses: actions/setup-node@v7
+        if: needs.validate-source.outputs.version == '0.1.50'
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Verify the supplement with the published Web SDK 0.1.49 consumer
+        if: needs.validate-source.outputs.version == '0.1.50'
+        run: |
+          exec 3>&1
+          stage=download
+          verify_dir="$(mktemp -d)"
+          trap 'rm -rf "$verify_dir"' EXIT
+          trap 'echo "::error::Linux tools consumer check failed at stage=$stage" >&3' ERR
+          exec >/dev/null 2>&1
+          url=https://github.com/PocketFlutter/pocket-releases/releases/download/sdk-v0.1.49/pocket-web-sdk-tools-darwin-arm64-0.1.49.tgz
+          curl -fsSL --retry 2 --max-time 90 "$url" -o "$verify_dir/web-sdk.tgz"
+          printf '%s  %s\n' f7dc65b3dbb5d603e41e28dd034b95251066b01946bf5fc86c415906b678f0ec "$verify_dir/web-sdk.tgz" | sha256sum -c -
+          stage=setup
+          mkdir "$verify_dir/sdk" "$verify_dir/tools"
+          tar -xzf "$verify_dir/web-sdk.tgz" -C "$verify_dir/sdk"
+          tar -xzf native-artifacts/linux-tools/pocket-tools-linux-x64-0.1.49.tgz -C "$verify_dir/tools"
+          export POCKET_TOOLS_PACKAGE="$verify_dir/tools/package"
+          cd "$verify_dir/sdk/package"
+          # Reuse only the JS wrapper. Keep nested optional package platform checks intact.
+          node -e 'const p = require("./package.json"); if (p.version !== "0.1.49" || p.os?.[0] !== "darwin" || p.cpu?.[0] !== "arm64") process.exit(1); p.os = ["linux"]; p.cpu = ["x64"]; require("node:fs").writeFileSync("package.json", JSON.stringify(p))'
+          npm run setup
+          stage=compile
+          printf 'globalThis.pocketLinuxConsumer = true;\n' > "$verify_dir/guest.js"
+          "$POCKET_TOOLS_PACKAGE/bin/pocketjs_bytecode" --input "$verify_dir/guest.js" \
+            --output "$verify_dir/guest.qjbc" --metadata "$verify_dir/guest.json"
+          test -s "$verify_dir/guest.qjbc"
+          node -e 'const fs = require("node:fs"); const read = path => JSON.parse(fs.readFileSync(path, "utf8")); if (read(process.argv[1]).runtimeAbi !== read(process.argv[2]).bytecodeAbi) process.exit(1);' \
+            "$verify_dir/guest.json" "$POCKET_TOOLS_PACKAGE/manifest.json"
+          printf 'Verified Linux tools with the public Web SDK consumer\n' >&3
+
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.3.9
@@ -750,11 +839,17 @@ jobs:
             "${ohos_flags[@]}"
           archive_name="pocket-flutter-open-sdk-${SDK_VERSION}.tar.gz"
           tar -C "$GITHUB_WORKSPACE/flutter-open-sdk-stage" -czf "$release_dir/$archive_name" "pocket-flutter-open-sdk-$SDK_VERSION"
+          extra_assets=()
+          if [[ "$SDK_VERSION" == "0.1.50" ]]; then
+            supplement=pocket-tools-linux-x64-0.1.49.tgz
+            cp "$GITHUB_WORKSPACE/native-artifacts/linux-tools/$supplement" "$release_dir/$supplement"
+            extra_assets+=("$supplement")
+          fi
           (
             cd "$release_dir"
             sha256sum -- "$archive_name" > "$archive_name.sha256"
             cp "$stage_dir/manifest.json" manifest.json
-            sha256sum -- "$archive_name" manifest.json > SHA256SUMS
+            sha256sum -- "$archive_name" manifest.json "${extra_assets[@]}" > SHA256SUMS
           )
           printf 'Exported and archived %s\n' "$archive_name" >&3
 
@@ -1052,6 +1147,15 @@ jobs:
 
           Distribution build: [Action ${GITHUB_RUN_ID}](https://github.com/${GH_REPO}/actions/runs/${GITHUB_RUN_ID}).
           EOF
+
+          if [[ "$SDK_VERSION" == "0.1.50" ]]; then
+            cat >> "$RUNNER_TEMP/flutter-release-notes.md" <<'EOF'
+
+          ## Web SDK 0.1.49 Linux x64 tools supplement
+
+          The attached Linux x64 tools archive pairs with the published Web SDK 0.1.49 for Guest compilation. It is covered by this release's SHA256SUMS.
+          EOF
+          fi
 
           gh release create "$RELEASE_TAG" ./* \
             --target "$GITHUB_SHA" \
