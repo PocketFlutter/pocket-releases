@@ -390,10 +390,167 @@ jobs:
         if: always()
         run: rm -rf pocket-source
 
+  build-desktop:
+    name: build-${{ matrix.target }}
+    needs: validate-source
+    runs-on: ${{ matrix.runner }}
+    environment: pocket-source-ci
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: windows-x64
+            runner: windows-2022
+            rust_target: x86_64-pc-windows-msvc
+            library: sdk/packages/pocket_flutter/windows/bin/pocket_flutter.dll
+          - target: linux-x64
+            runner: ubuntu-24.04
+            rust_target: x86_64-unknown-linux-gnu
+            library: sdk/packages/pocket_flutter/linux/lib/libpocket_flutter.so
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: PocketFlutter/Pocket
+          ref: ${{ needs.validate-source.outputs.source_sha }}
+          path: pocket-source
+          ssh-key: ${{ secrets.POCKET_SOURCE_SSH_KEY }}
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.9
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.1
+          targets: ${{ matrix.rust_target }}
+
+      - name: Install native build dependencies on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev llvm-dev pkg-config patch binutils
+
+      - name: Install patch on Windows
+        if: runner.os == 'Windows'
+        run: choco install patch -y --no-progress
+
+      - name: Build and verify Linux x64 runtime library
+        if: runner.os == 'Linux'
+        working-directory: pocket-source
+        env:
+          SOURCE_SHA: ${{ needs.validate-source.outputs.source_sha }}
+          LIBRARY: ${{ matrix.library }}
+        run: |
+          exec 3>&1
+          stage=checkout
+          trap 'echo "::error::Linux runtime verification failed at stage=$stage" >&3' ERR
+          exec >/dev/null 2>&1
+          [[ "$(git rev-parse --verify HEAD)" == "$SOURCE_SHA" ]]
+          stage=prepare
+          python3 sdk/scripts/prepare_upstream.py
+          bun install --frozen-lockfile --cwd sdk/.cache/pocketjs
+          cargo fetch --locked --manifest-path sdk/native/Cargo.toml
+          stage=build
+          export LIBCLANG_PATH="$(llvm-config --libdir)"
+          export POCKET_LINUX_ARCH=x86_64
+          export RUSTFLAGS="--remap-path-prefix=$PWD=/pocket --remap-path-prefix=$HOME=/pocket"
+          prefix_cflags="-ffile-prefix-map=$PWD=/pocket -ffile-prefix-map=$HOME=/pocket -fmacro-prefix-map=$PWD=/pocket -fmacro-prefix-map=$HOME=/pocket"
+          export CFLAGS="$prefix_cflags" CXXFLAGS="$prefix_cflags"
+          bash sdk/scripts/build_native.sh linux
+          stage=architecture
+          test -s "$LIBRARY"
+          readelf -h "$LIBRARY" > "$RUNNER_TEMP/linux-elf-header.txt"
+          grep -Eq 'Class:[[:space:]]+ELF64' "$RUNNER_TEMP/linux-elf-header.txt"
+          grep -Eq 'Machine:[[:space:]]+Advanced Micro Devices X86-64' "$RUNNER_TEMP/linux-elf-header.txt"
+          grep -Eq 'Type:[[:space:]]+DYN' "$RUNNER_TEMP/linux-elf-header.txt"
+          stage=ffi
+          nm -D --defined-only "$LIBRARY" | awk '{print $NF}' > "$RUNNER_TEMP/linux-ffi-exports.txt"
+          while IFS= read -r symbol; do
+            if [[ -n "$symbol" ]]; then
+              grep -Fxq "${symbol#_}" "$RUNNER_TEMP/linux-ffi-exports.txt"
+            fi
+          done < sdk/native/exported_symbols_apple.txt
+          stage=sanitization
+          if strings -a "$LIBRARY" | grep -F -e "$GITHUB_WORKSPACE" -e "$HOME" > /dev/null; then
+            false
+          fi
+          printf 'Verified Linux x64 runtime library\n' >&3
+
+      - name: Build and verify Windows x64 runtime library
+        if: runner.os == 'Windows'
+        shell: pwsh
+        working-directory: pocket-source
+        env:
+          SOURCE_SHA: ${{ needs.validate-source.outputs.source_sha }}
+          LIBRARY: ${{ matrix.library }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = 'checkout'
+          try {
+            $actual = git rev-parse --verify HEAD 2>$null
+            if ($LASTEXITCODE -ne 0 -or $actual -ne $env:SOURCE_SHA) { throw 'SHA mismatch' }
+            $stage = 'prepare'
+            & python sdk/scripts/prepare_upstream.py *> $null
+            if ($LASTEXITCODE -ne 0) { throw 'upstream' }
+            & bun install --frozen-lockfile --cwd sdk/.cache/pocketjs *> $null
+            if ($LASTEXITCODE -ne 0) { throw 'bun' }
+            & cargo fetch --locked --manifest-path sdk/native/Cargo.toml *> $null
+            if ($LASTEXITCODE -ne 0) { throw 'fetch' }
+            $stage = 'build'
+            $env:RUSTFLAGS = "--remap-path-prefix=$($PWD.Path)=/pocket --remap-path-prefix=$HOME=/pocket"
+            $env:CL = '/pathmap:"{0}"=/pocket /pathmap:"{1}"=/pocket' -f $PWD.Path, $HOME
+            & ./sdk/scripts/build_native_windows.ps1 -SkipPrepare *> $null
+            $stage = 'architecture'
+            if (!(Test-Path -LiteralPath $env:LIBRARY -PathType Leaf) -or (Get-Item -LiteralPath $env:LIBRARY).Length -eq 0) {
+              throw 'missing DLL'
+            }
+            $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+            $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
+            if ($LASTEXITCODE -ne 0 -or !$vs) { throw 'MSVC tools unavailable' }
+            $dumpbin = Get-ChildItem "$vs/VC/Tools/MSVC/*/bin/Hostx64/x64/dumpbin.exe" |
+              Sort-Object FullName -Descending | Select-Object -First 1
+            $headers = & $dumpbin.FullName /headers $env:LIBRARY 2>$null
+            if ($LASTEXITCODE -ne 0 -or !($headers -match '(?i)\b8664 machine \(x64\)')) { throw 'not PE x64' }
+            $stage = 'ffi'
+            $exports = & $dumpbin.FullName /exports $env:LIBRARY 2>$null
+            if ($LASTEXITCODE -ne 0) { throw 'exports unavailable' }
+            $symbols = $exports | ForEach-Object {
+              if ($_ -match '^\s+\d+\s+[0-9A-F]+\s+[0-9A-F]+\s+(pocket_\w+)\s*$') { $Matches[1] }
+            }
+            foreach ($symbol in (Get-Content sdk/native/exported_symbols_apple.txt)) {
+              if ($symbol.Trim() -and $symbol.Trim().TrimStart('_') -cnotin $symbols) { throw 'missing export' }
+            }
+            $deps = & $dumpbin.FullName /dependents $env:LIBRARY 2>$null
+            if ($LASTEXITCODE -ne 0 -or ($deps -match '(?i)\b(?:VCRUNTIME|MSVCP)\d+[^\s]*\.dll')) { throw 'unexpected dynamic CRT' }
+            $stage = 'sanitization'
+            $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $env:LIBRARY).Path)
+            foreach ($encoding in @([Text.Encoding]::Latin1, [Text.Encoding]::Unicode)) {
+              $contents = $encoding.GetString($bytes).Replace([char]47, [char]92)
+              foreach ($prefix in @($env:GITHUB_WORKSPACE, $HOME)) {
+                if ($contents.Contains($prefix.Replace([char]47, [char]92), [StringComparison]::OrdinalIgnoreCase)) { throw 'host path' }
+              }
+            }
+            Write-Output 'Verified Windows x64 runtime library'
+          } catch {
+            throw "Windows runtime verification failed at stage=$stage"
+          }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pocket-flutter-${{ matrix.target }}
+          path: pocket-source/${{ matrix.library }}
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Remove private source checkout
+        if: always()
+        run: rm -rf pocket-source
+
   export-and-verify:
     name: export-and-verify
-    needs: [validate-source, build-android, build-apple, build-ohos]
-    if: ${{ always() && needs.validate-source.result == 'success' && needs.build-android.result == 'success' && needs.build-apple.result == 'success' && (inputs.include_ohos != true || needs.build-ohos.result == 'success') }}
+    needs: [validate-source, build-android, build-apple, build-ohos, build-desktop]
+    if: ${{ always() && needs.validate-source.result == 'success' && needs.build-android.result == 'success' && needs.build-apple.result == 'success' && needs.build-desktop.result == 'success' && (inputs.include_ohos != true || needs.build-ohos.result == 'success') }}
     runs-on: ubuntu-24.04
     environment: pocket-source-ci
     steps:
@@ -426,6 +583,16 @@ jobs:
           path: native-artifacts/apple
 
       - uses: actions/download-artifact@v8
+        with:
+          name: pocket-flutter-windows-x64
+          path: native-artifacts/windows
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: pocket-flutter-linux-x64
+          path: native-artifacts/linux
+
+      - uses: actions/download-artifact@v8
         if: inputs.include_ohos == true
         with:
           name: pocket-flutter-ohos-arm64
@@ -451,7 +618,10 @@ jobs:
             mac_lib="$GITHUB_WORKSPACE/native-artifacts/apple/libpocket_flutter.a"
           fi
           android_so="$GITHUB_WORKSPACE/native-artifacts/android/libpocket_flutter.so"
+          windows_dll="$GITHUB_WORKSPACE/native-artifacts/windows/pocket_flutter.dll"
+          linux_so="$GITHUB_WORKSPACE/native-artifacts/linux/libpocket_flutter.so"
           test -n "$ios_xcfw" && test -n "$mac_lib" && test -s "$android_so"
+          test -s "$windows_dll" && test -s "$linux_so"
           ohos_flags=(--exclude-ohos)
           if [[ "${{ inputs.include_ohos }}" == "true" ]]; then
             ohos_so="$GITHUB_WORKSPACE/native-artifacts/ohos/libpocket_flutter.so"
@@ -463,6 +633,8 @@ jobs:
             --android-lib="$android_so" \
             --ios-xcframework="$ios_xcfw" \
             --macos-lib="$mac_lib" \
+            --windows-lib="$windows_dll" \
+            --linux-lib="$linux_so" \
             "${ohos_flags[@]}"
           archive_name="pocket-flutter-open-sdk-${SDK_VERSION}.tar.gz"
           tar -C "$GITHUB_WORKSPACE/flutter-open-sdk-stage" -czf "$release_dir/$archive_name" "pocket-flutter-open-sdk-$SDK_VERSION"
@@ -593,14 +765,118 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  verify-desktop-consumer:
+    name: verify-consumer-${{ matrix.platform }}-x64
+    needs: [validate-source, export-and-verify]
+    if: ${{ !cancelled() && needs.validate-source.result == 'success' && needs.export-and-verify.result == 'success' }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows
+            runner: windows-2022
+            bundled: build/windows/x64/runner/Release/pocket_flutter.dll
+          - platform: linux
+            runner: ubuntu-24.04
+            bundled: build/linux/x64/release/bundle/lib/libpocket_flutter.so
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: pocket-flutter-open-sdk-release
+          path: release-assets
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.50.0"
+          channel: stable
+          cache: false
+
+      - name: Install Flutter Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev libstdc++-12-dev
+
+      - name: Build and verify a standalone Flutter desktop consumer
+        shell: pwsh
+        env:
+          SDK_VERSION: ${{ needs.validate-source.outputs.version }}
+          PLATFORM: ${{ matrix.platform }}
+          BUNDLED_LIBRARY: ${{ matrix.bundled }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = 'archive'
+          $verifyDir = Join-Path $env:RUNNER_TEMP 'pocket-open-sdk-desktop-consumer'
+          try {
+            New-Item -ItemType Directory $verifyDir | Out-Null
+            $name = "pocket-flutter-open-sdk-$env:SDK_VERSION"
+            $archive = Join-Path $env:GITHUB_WORKSPACE "release-assets/$name.tar.gz"
+            $checksum = ((Get-Content -LiteralPath "$archive.sha256" -Raw).Trim() -split '\s+')[0]
+            if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ine $checksum) { throw 'checksum mismatch' }
+            $tarArgs = @('-xzf', $archive, '-C', $verifyDir)
+            if ($env:PLATFORM -eq 'windows') {
+              # Windows runners may lack symlink privileges. These links are used by Apple/OHOS.
+              $tarArgs += "--exclude=$name/sdk/packages/pocket_archive/macos"
+              $tarArgs += "--exclude=$name/sdk/packages/pocket_archive/native"
+            }
+            & tar @tarArgs *> $null
+            if ($LASTEXITCODE -ne 0) { throw 'archive extraction failed' }
+            $stage = 'create'
+            $app = Join-Path $verifyDir 'consumer'
+            & flutter create --no-pub --platforms=$env:PLATFORM --project-name=pocket_consumer $app *> $null
+            if ($LASTEXITCODE -ne 0) { throw 'scaffold failed' }
+            $sdk = (Join-Path $verifyDir "$name/sdk").Replace([IO.Path]::DirectorySeparatorChar, '/')
+            @"
+          name: pocket_consumer
+          publish_to: none
+          version: 1.0.0
+          environment:
+            sdk: ^3.9.2
+          dependencies:
+            flutter:
+              sdk: flutter
+            pocket_sdk:
+              path: "$sdk"
+          "@ | Set-Content -LiteralPath "$app/pubspec.yaml"
+            @'
+          import 'package:flutter/widgets.dart';
+          import 'package:pocket_sdk/pocket_sdk.dart';
+
+          void main() {
+            const config = PocketAppConfig(appId: 'com.example.consumer');
+            runApp(Text(config.appId, textDirection: TextDirection.ltr));
+          }
+          '@ | Set-Content -LiteralPath "$app/lib/main.dart"
+            Push-Location $app
+            try {
+              $stage = 'build'
+              & flutter build $env:PLATFORM --release *> $null
+              if ($LASTEXITCODE -ne 0) { throw 'consumer build failed' }
+              $stage = 'bundle'
+              $library = Get-Item -LiteralPath $env:BUNDLED_LIBRARY
+              if ($library.Length -eq 0) { throw 'runtime library missing from bundle' }
+            } finally {
+              Pop-Location
+            }
+            Write-Output 'Verified standalone Flutter consumer and its bundled runtime'
+          } catch {
+            throw "Flutter desktop consumer verification failed at stage=$stage"
+          } finally {
+            if (Test-Path -LiteralPath $verifyDir) {
+              Remove-Item -Recurse -Force -LiteralPath $verifyDir
+            }
+          }
+
   publish:
     name: Publish Flutter Open-SDK Release & Git Repo
-    needs: [validate-source, export-and-verify]
+    needs: [validate-source, export-and-verify, verify-desktop-consumer]
     if: >-
       !cancelled() &&
       inputs.publish_release &&
       needs.validate-source.result == 'success' &&
-      needs.export-and-verify.result == 'success'
+      needs.export-and-verify.result == 'success' &&
+      needs.verify-desktop-consumer.result == 'success'
     runs-on: ubuntu-24.04
     environment: pocket-source-ci
     permissions:
@@ -644,6 +920,8 @@ jobs:
           - Android \`arm64-v8a\`: \`sdk/packages/pocket_flutter/android/src/main/jniLibs/arm64-v8a/libpocket_flutter.so\`
           - iOS \`15.0+\` (\`arm64\` device & \`arm64\` simulator): \`sdk/packages/pocket_flutter/ios/pocket_flutter/Frameworks/PocketFlutter.xcframework\`
           - macOS \`12.0+\` \`arm64\`: \`sdk/packages/pocket_flutter/macos/Frameworks/libpocket_flutter.a\`
+          - Windows x64 \`sdk/packages/pocket_flutter/windows/bin/pocket_flutter.dll\`
+          - Linux x64 \`sdk/packages/pocket_flutter/linux/lib/libpocket_flutter.so\`
 
           ## Consumption Options
 
@@ -712,4 +990,6 @@ jobs:
           test -s "$anon_check/sdk/packages/pocket_flutter/android/src/main/jniLibs/arm64-v8a/libpocket_flutter.so"
           test -s "$anon_check/sdk/packages/pocket_flutter/ios/pocket_flutter/Frameworks/PocketFlutter.xcframework/Info.plist"
           test -s "$anon_check/sdk/packages/pocket_flutter/macos/Frameworks/libpocket_flutter.a"
+          test -s "$anon_check/sdk/packages/pocket_flutter/windows/bin/pocket_flutter.dll"
+          test -s "$anon_check/sdk/packages/pocket_flutter/linux/lib/libpocket_flutter.so"
           rm -rf "$anon_check"
