@@ -719,6 +719,21 @@ jobs:
           unset GITHUB_ACTIONS
           npm exec --yes --package=bun@1.4.4 -- bun test --timeout 60000 editor/test/studio_upgrade.test.ts editor/test/source_upgrade_git.test.ts scripts/tests/editor_service.test.ts scripts/tests/install_studio.test.ts
 
+      - name: Verify ThreeRT scene, renderer and showcase suites
+        working-directory: pocket-source/sdk
+        run: |
+          [[ -f packages/pocket_threert/package.json ]] || exit 0
+          exec 3>&1
+          trap 'echo "::error::ThreeRT suite failed at $stage" >&3' ERR
+          exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
+          stage=package
+          bun test --timeout 60000 ./packages/pocket_threert/test
+          stage=export
+          bun test --timeout 60000 scripts/tests/export_web_sdk.test.ts scripts/tests/license_metadata.test.ts
+          stage=registry
+          bun test --timeout 60000 scripts/tests/package_registry.test.ts
+
       - name: Verify Open SDK client, guest build and signed registry
         working-directory: pocket-source/sdk
         env:
