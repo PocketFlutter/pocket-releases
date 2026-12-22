@@ -375,6 +375,106 @@ jobs:
           unset GITHUB_ACTIONS
           cargo clippy --locked --manifest-path sdk/native/Cargo.toml --all-targets
 
+      - name: Check native panic location redaction
+        env:
+          NATIVE_PANIC_LOCATOR: &native_panic_locator |
+            import re
+            import subprocess
+            import sys
+            from pathlib import Path
+
+            test = rb"([A-Za-z_][A-Za-z0-9_:#.-]{0,299})"
+            failed_test = re.compile(rb"test " + test + rb" \.\.\. FAILED\n?")
+            panic = re.compile(rb"thread '" + test + rb"'(?: \([0-9]{1,10}\))? panicked at "
+                               rb"((?:sdk/native/)?(?:src|tests)/[A-Za-z0-9_./-]+\.rs):"
+                               rb"([1-9][0-9]{0,5}):([1-9][0-9]{0,4}):\n?")
+            root = Path.cwd()
+            with open(sys.argv[1], "rb") as log:
+                failed = set()
+                test_result_failed = False
+                for line in log:
+                    if line.startswith(b"error: could not compile "):
+                        sys.exit(0)
+                    test_result_failed |= line.startswith(b"test result: FAILED.")
+                    match = failed_test.fullmatch(line)
+                    if match:
+                        failed.add(match[1])
+                if not test_result_failed or not failed:
+                    sys.exit(0)
+
+                paths = subprocess.check_output(["git", "ls-files", "-z", "--", "sdk/native/src", "sdk/native/tests"])
+                files = {path: index for index, path in enumerate(
+                    sorted({path for path in paths.split(b"\0") if path.endswith(b".rs")}), 1)}
+                seen = set()
+                log.seek(0)
+                for line in log:
+                    match = panic.fullmatch(line)
+                    if not match or match[1] not in failed:
+                        continue
+                    path = match[2]
+                    if not path.startswith(b"sdk/native/"):
+                        path = b"sdk/native/" + path
+                    if path not in files:
+                        continue
+                    line_number, column = map(int, match.groups()[2:])
+                    location = (files[path], line_number, column)
+                    if location in seen:
+                        continue
+                    try:
+                        source = root / path.decode("ascii")
+                        if source.resolve(strict=True) != source or not source.is_file():
+                            continue
+                        with source.open(encoding="utf-8") as content:
+                            source_line = next((text for index, text in enumerate(content, 1) if index == line_number), None)
+                    except (OSError, UnicodeError):
+                        continue
+                    if source_line is None or column > len(source_line.rstrip("\n")) + 1:
+                        continue
+                    seen.add(location)
+                    print("Native assertion file=%d line=%d column=%d" % location)
+                    if len(seen) == 3:
+                        break
+        run: |
+          exec 3>&1
+          trap 'echo "::error::Native panic location redaction self-check failed" >&3' ERR
+          exec >/dev/null 2>&1
+          fixture=$(mktemp -d "$RUNNER_TEMP/native-panic-fixture.XXXXXXXX")
+          trap 'rm -rf -- "$fixture"' EXIT
+          cd "$fixture"
+          git init -q 3>&-
+          mkdir -p sdk/native/{src,tests}
+          printf 'fn first() {}\nfn second() {}\n' > sdk/native/src/a.rs
+          printf 'fn third() {}\n' > sdk/native/tests/z.rs
+          printf 'fn untracked() {}\n' > sdk/native/src/untracked.rs
+          git add -- sdk/native/tests/z.rs sdk/native/src/a.rs 3>&-
+          cat > fixture.log <<'LOG'
+          thread 'fixture::other' panicked at src/a.rs:1:1:
+          thread 'fixture::first' (71) panicked at src/a.rs:2:4:
+          Synthetic private assertion message
+          thread 'fixture::first' panicked at sdk/native/src/a.rs:2:4:
+          thread 'fixture::first' panicked at src/a.rs:3:1:
+          thread 'fixture::first' panicked at src/a.rs:1:99:
+          thread 'fixture::first' panicked at src/a.rs:1:01:
+          thread 'fixture::first' panicked at src/untracked.rs:1:1:
+          thread 'fixture::first' panicked at src/other/a.rs:1:1:
+          thread 'fixture::first' panicked at /tmp/src/a.rs:1:1:
+          thread 'fixture::first' panicked at src/a.rs:1:1: trailing message
+           --> src/a.rs:1:1
+          thread 'fixture::second' panicked at tests/z.rs:1:4:
+          thread 'fixture::second' panicked at src/a.rs:1:1:
+          thread 'fixture::second' panicked at tests/z.rs:1:1:
+          test fixture::first ... FAILED
+          test fixture::second ... FAILED
+          test result: FAILED. 0 passed; 2 failed
+          LOG
+          output=$(python3 -I -c "$NATIVE_PANIC_LOCATOR" fixture.log 2>&1 3>&-)
+          expected=$'Native assertion file=1 line=2 column=4\nNative assertion file=2 line=1 column=4\nNative assertion file=1 line=1 column=1'
+          [[ "$output" == "$expected" ]]
+          printf 'error: could not compile synthetic_fixture\n' >> fixture.log
+          output=$(python3 -I -c "$NATIVE_PANIC_LOCATOR" fixture.log 2>&1 3>&-)
+          [[ -z "$output" ]]
+          echo "Native panic location redaction self-check passed" >&3
+
       - name: Diagnose native memory safety with AddressSanitizer
         id: asan-tests
         working-directory: pocket-source
@@ -386,6 +486,7 @@ jobs:
           ASAN_OPTIONS: "detect_leaks=0:abort_on_error=1:disable_coredump=0"
           ASAN_SYMBOLIZER_PATH: /usr/bin/llvm-symbolizer
           RUST_TEST_NOCAPTURE: "1"
+          NATIVE_PANIC_LOCATOR: *native_panic_locator
           NATIVE_FAILURE_CLASSIFIER: &native_failure_classifier |
             /^==[0-9]+==ERROR: AddressSanitizer:/ || /^SUMMARY: AddressSanitizer:/ { report = 1 }
             /^(==[0-9]+==)?AddressSanitizer:DEADLYSIGNAL$/ { deadly = 1 }
@@ -426,6 +527,7 @@ jobs:
               rc=$?
               printf "::error::Native ASan stage=test attempt=%d exit=%d\n" "$attempt" "$rc" >&3
               awk -v rc="$rc" "$NATIVE_FAILURE_CLASSIFIER" "$test_log" >&3 || :
+              python3 -I -c "$NATIVE_PANIC_LOCATOR" "$test_log" >&3 2>/dev/null 3>&- || :
               exit "$rc"
             fi
           done
@@ -435,6 +537,7 @@ jobs:
         working-directory: pocket-source
         env:
           NATIVE_FAILURE_CLASSIFIER: *native_failure_classifier
+          NATIVE_PANIC_LOCATOR: *native_panic_locator
         run: |
           exec 3>&1
           stage=log-setup
@@ -454,6 +557,7 @@ jobs:
             rc=$?
             printf "::error::Native runtime stage=initial exit=%d\n" "$rc" >&3
             awk -v rc="$rc" "$NATIVE_FAILURE_CLASSIFIER" "$test_log" >&3 || :
+            python3 -I -c "$NATIVE_PANIC_LOCATOR" "$test_log" >&3 2>/dev/null 3>&- || :
             exit "$rc"
           fi
           stage=stress-loop
@@ -464,6 +568,7 @@ jobs:
               rc=$?
               printf "::error::Native runtime stage=stress attempt=%d exit=%d\n" "$attempt" "$rc" >&3
               awk -v rc="$rc" "$NATIVE_FAILURE_CLASSIFIER" "$test_log" >&3 || :
+              python3 -I -c "$NATIVE_PANIC_LOCATOR" "$test_log" >&3 2>/dev/null 3>&- || :
               exit 1
             fi
           done
