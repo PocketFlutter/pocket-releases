@@ -1361,18 +1361,72 @@ jobs:
         working-directory: pocket-source
         run: |
           exec 3>&1
-          trap 'echo "::error::Run static checks & Rust vector unit tests failed" >&3' ERR
+          stage=setup
+          trap 'rc=$?; printf "::error::Vector checks failed stage=%s exit=%d\n" "$stage" "$rc" >&3' ERR
           exec >/dev/null 2>&1
           unset GITHUB_ACTIONS
+          stage=architecture
           python3 sdk/scripts/check_architecture.py
+          stage=api-docs
           python3 sdk/scripts/check_api_docs.py
+          stage=preview-syntax
           node --check sdk/editor/client/preview.js
+          stage=rust-clippy
           cargo clippy --locked --manifest-path sdk/native/Cargo.toml --all-targets
-          cargo test --locked --manifest-path sdk/native/Cargo.toml --lib vector
-          cargo test --locked --manifest-path sdk/native/Cargo.toml -p pocketjs-core --lib vector
-          cargo test --locked --manifest-path sdk/native/Cargo.toml -p pocket-draw-ops
-          cargo test --locked --manifest-path sdk/native/Cargo.toml -p pocket-present --lib
-          cargo test --locked --manifest-path sdk/native/Cargo.toml -p pocket-raster --lib
+
+          stage=test-log-setup
+          test_log="$(mktemp "$RUNNER_TEMP/vector-test.XXXXXXXX")"
+          trap 'rm -f -- "$test_log"' EXIT
+          failed=0
+          run_vector_tests() {
+            local suite="$1" rc=0
+            shift
+            if "$@" >"$test_log" 2>&1; then
+              :
+            else
+              rc=$?
+              failed=1
+            fi
+            printf 'Vector tests suite=%s exit=%d\n' "$suite" "$rc" >&3
+            awk '
+              /^error\[E[0-9][0-9][0-9][0-9]\]/ {
+                code = substr($0, 7, 5)
+                if (codes < 4 && !seen[code]++) {
+                  printf "Vector compiler error=%s\n", code
+                  codes++
+                }
+              }
+              /^error: .*cannot be tested because it requires dev-dependencies/ ||
+              /^error: .*can only test a package with dev-dependencies/ {
+                dev_dependencies = 1
+              }
+              /^error: .*did not match any packages/ {
+                package_selection = 1
+              }
+              /^test result: (ok|FAILED)\. [0-9]+ passed; [0-9]+ failed; [0-9]+ ignored;/ {
+                summaries++
+                passed += $4
+                failed += $6
+                ignored += $8
+              }
+              END {
+                if (dev_dependencies) print "Vector Cargo error=dev-dependencies"
+                if (package_selection) print "Vector Cargo error=package-selection"
+                printf "Vector summaries=%d passed=%.0f failed=%.0f ignored=%.0f\n",
+                  summaries, passed, failed, ignored
+              }
+            ' "$test_log" >&3
+          }
+          stage=rust-tests
+          run_vector_tests native-vector cargo test --locked --manifest-path sdk/native/Cargo.toml --lib vector
+          run_vector_tests core-vector cargo test --locked --manifest-path sdk/native/Cargo.toml -p pocketjs-core --lib vector
+          run_vector_tests draw-ops cargo test --locked --manifest-path sdk/native/Cargo.toml -p pocket-draw-ops
+          run_vector_tests present cargo test --locked --manifest-path sdk/native/Cargo.toml -p pocket-present --lib
+          run_vector_tests raster cargo test --locked --manifest-path sdk/native/Cargo.toml -p pocket-raster --lib
+          if (( failed != 0 )); then
+            echo "::error::Run static checks & Rust vector unit tests failed" >&3
+            exit 1
+          fi
 
       - name: Build release pocket_probe and pocketjs_bytecode
         working-directory: pocket-source
