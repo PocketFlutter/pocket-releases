@@ -900,7 +900,8 @@ jobs:
         run: |
           exec 3>&1
           exec >/dev/null 2>&1
-          trap 'rc=$?; printf "::error::Showcase suites failed exit=%d step=0 module=0 line=0 column=0\n" "$rc" >&3' ERR
+          empty_location='step=0 module=0 line=0 column=0 caller1Module=0 caller1Line=0 caller1Column=0 caller2Module=0 caller2Line=0 caller2Column=0 caller3Module=0 caller3Line=0 caller3Column=0'
+          trap 'rc=$?; printf "::error::Showcase suites failed exit=%d %s\n" "$rc" "$empty_location" >&3' ERR
           unset GITHUB_ACTIONS
           report="$(mktemp)"
           trap 'rm -f -- "$report"' EXIT
@@ -910,7 +911,7 @@ jobs:
             rc=$?
           fi
 
-          # Only a tracked test module and numeric source position can leave the runner.
+          # Only tracked module IDs and numeric positions can leave the runner.
           location="$(SHOWCASE_ROOT="$PWD" LC_ALL=C awk '
             FILENAME == ARGV[1] {
               if ($0 ~ /^demo\/js\/tests\/[A-Za-z0-9_-][A-Za-z0-9_.-]*\.ts$/ && modules < 999) moduleId[$0] = ++modules
@@ -922,13 +923,17 @@ jobs:
             }
             /^test_guest: [A-Za-z0-9 ()&-]+$/ {
               if (step < 11) step++
-              module = line = column = errorContext = 0
+              positions = errorContext = inStack = 0
               next
             }
-            /^[ \t]*(error:|AssertionError([ \t]+\[[A-Z_]+\])?:|code:[ \t]*["\047]ERR_ASSERTION["\047])/ {
-              errorContext = 1
+            inStack && !/^[ \t]+at / {
+              inStack = errorContext = 0
             }
-            step > 0 && step <= 10 && errorContext && !module && /^[ \t]+at / {
+            /^[ \t]*(error:|AssertionError([ \t]+\[[A-Z_]+\])?:|code:[ \t]*["\047]ERR_ASSERTION["\047])/ {
+              if (!positions) errorContext = 1
+            }
+            step > 0 && step <= 10 && errorContext && positions < 4 && /^[ \t]+at / {
+              inStack = 1
               prefix = ENVIRON["SHOWCASE_ROOT"] "/demo/js/tests/"
               if (index($0, prefix)) {
                 site = "demo/js/tests/" substr($0, index($0, prefix) + length(prefix))
@@ -939,16 +944,26 @@ jobs:
               sub(/\)?[ \t]*$/, "", site)
               if (site !~ /^[A-Za-z0-9_.\/-]+:[1-9][0-9]*:[1-9][0-9]*$/) next
               split(site, parts, ":")
-              if (moduleId[parts[1]] && length(parts[2]) <= 6 && length(parts[3]) <= 4) {
-                module = moduleId[parts[1]]
-                line = parts[2]
-                column = parts[3]
+              if (!moduleId[parts[1]] || length(parts[2]) > 6 || length(parts[3]) > 4 ||
+                  (positions && parts[1] !~ /\.test\.ts$/)) next
+              for (i = 1; i <= positions; i++) {
+                if (site == seen[i]) next
               }
+              seen[++positions] = site
+              module[positions] = moduleId[parts[1]]
+              line[positions] = parts[2]
+              column[positions] = parts[3]
             }
             END {
-              printf "step=%d module=%d line=%d column=%d", (step <= 10 ? step : 0), module, line, column
+              printf "step=%d module=%d line=%d column=%d",
+                (step <= 10 ? step : 0), (positions ? module[1] : 0), (positions ? line[1] : 0), (positions ? column[1] : 0)
+              for (i = 1; i <= 3; i++) {
+                j = i + 1
+                printf " caller%dModule=%d caller%dLine=%d caller%dColumn=%d",
+                  i, (j <= positions ? module[j] : 0), i, (j <= positions ? line[j] : 0), i, (j <= positions ? column[j] : 0)
+              }
             }
-          ' <(git ls-files -- demo/js/tests 3>&-) "$report")" || location='step=0 module=0 line=0 column=0'
+          ' <(git ls-files -- demo/js/tests 3>&-) "$report")" || location="$empty_location"
           printf '::error::Showcase suites failed exit=%d %s\n' "$rc" "$location" >&3
           exit "$rc"
 
