@@ -1377,6 +1377,7 @@ jobs:
           stage=test-log-setup
           test_log="$(mktemp "$RUNNER_TEMP/vector-test.XXXXXXXX")"
           trap 'rm -f -- "$test_log"' EXIT
+          export CARGO_TERM_COLOR=never
           failed=0
           run_vector_tests() {
             local suite="$1" rc=0
@@ -1388,10 +1389,10 @@ jobs:
               failed=1
             fi
             printf 'Vector tests suite=%s exit=%d\n' "$suite" "$rc" >&3
-            awk '
+            awk -v rc="$rc" '
               /^error\[E[0-9][0-9][0-9][0-9]\]/ {
                 code = substr($0, 7, 5)
-                if (codes < 4 && !seen[code]++) {
+                if (rc && codes < 4 && !seen[code]++) {
                   printf "Vector compiler error=%s\n", code
                   codes++
                 }
@@ -1403,6 +1404,42 @@ jobs:
               /^error: .*did not match any packages/ {
                 package_selection = 1
               }
+              rc && /^[[:space:]]*Compiling / { compiling = 1 }
+              rc && /^[[:space:]]*Running (unittests|tests|Doc-tests) / { launched = 1 }
+              rc && /^running [0-9]+ tests?$/ {
+                started++
+                test_count += $2
+              }
+              rc && /^warning(:|\[|$)/ { primary = 0 }
+              rc && /^error(:|\[|$)/ { primary = 1 }
+              rc && primary && positions < 2 &&
+                /^[[:space:]]*--> .*\.rs:[0-9]+:[0-9]+[[:space:]]*$/ {
+                path = $0
+                kind = "other-rust"
+                if (path ~ /engine\/core\/src\/tests\.rs:/) kind = "core-tests"
+                else if (path ~ /engine\/core\/src\/lib\.rs:/) kind = "core-lib"
+                else if (path ~ /engine\/core\/src\/vector\.rs:/) kind = "core-vector"
+                sub(/^.*\.rs:/, "", path)
+                split(path, coordinates, ":")
+                if (coordinates[1] <= 1000000 && coordinates[2] <= 1000000) {
+                  printf "Vector compiler location=%s line=%d column=%d\n", kind, coordinates[1], coordinates[2]
+                  positions++
+                  primary = 0
+                }
+              }
+              rc && /^error: .*workspace/ { workspace = 1 }
+              rc && /^error: .*lock file.*(needs to be updated|locked)/ { lockfile = 1 }
+              rc && /has overflowed its stack|fatal runtime error: stack overflow/ { stack = 1 }
+              rc && /^error: linking with / { link = 1 }
+              rc && /^error: could not compile / { compile_error = 1 }
+              rc && /^error: .*([Uu]nexpected (closing delimiter|token)|[Uu]nclosed delimiter|[Ee]xpected .*found)/ { syntax = 1 }
+              rc && /^error: .*macro/ { macro = 1 }
+              rc && /^error: .*(couldn.t read|failed to read|No such file or directory)/ { file = 1 }
+              rc && /process didn.t exit successfully/ { process_exit = 1 }
+              rc && /signal: (6|9|11)([^0-9]|$)/ {
+                match($0, /signal: (6|9|11)([^0-9]|$)/)
+                signal = substr($0, RSTART + 8, RLENGTH - 8) + 0
+              }
               /^test result: (ok|FAILED)\. [0-9]+ passed; [0-9]+ failed; [0-9]+ ignored;/ {
                 summaries++
                 passed += $4
@@ -1410,8 +1447,22 @@ jobs:
                 ignored += $8
               }
               END {
-                if (dev_dependencies) print "Vector Cargo error=dev-dependencies"
-                if (package_selection) print "Vector Cargo error=package-selection"
+                if (rc) {
+                  printf "Vector progress compiling=%d launched=%d started=%d tests=%.0f\n",
+                    compiling, launched, started, test_count
+                  if (workspace) print "Vector Cargo error=workspace"
+                  if (lockfile) print "Vector Cargo error=lockfile"
+                  if (stack) print "Vector execution error=stack-overflow"
+                  if (link) print "Vector compiler category=link"
+                  if (compile_error) print "Vector compiler category=compile-failed"
+                  if (syntax) print "Vector compiler category=syntax"
+                  if (macro) print "Vector compiler category=macro"
+                  if (file) print "Vector compiler category=file"
+                  if (process_exit) print "Vector execution error=process-exit"
+                  if (signal) printf "Vector execution signal=%d\n", signal
+                }
+                if (rc && dev_dependencies) print "Vector Cargo error=dev-dependencies"
+                if (rc && package_selection) print "Vector Cargo error=package-selection"
                 printf "Vector summaries=%d passed=%.0f failed=%.0f ignored=%.0f\n",
                   summaries, passed, failed, ignored
               }
