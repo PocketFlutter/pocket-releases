@@ -890,6 +890,7 @@ jobs:
         if: ${{ !cancelled() && (steps.sdk-js-suites.outcome == 'success' || steps.sdk-js-suites.outcome == 'failure') }}
         working-directory: pocket-source
         env:
+          POCKET_BUILD_GUEST: "1"
           POCKET_WEB_RUNTIME: ${{ github.workspace }}/pocket-source/sdk/.pocket-build/web-engine/pocket-web.js
           POCKET_WEB_ENGINE: ${{ github.workspace }}/pocket-source/sdk/.pocket-build/web-engine/pocketjs.wasm
           POCKET_SOURCE_BUILD: "1"
@@ -898,10 +899,58 @@ jobs:
           POCKET_REQUIRE_REAL: "1"
         run: |
           exec 3>&1
-          trap 'echo "::error::Run Showcase guest compilation, ablation, and native probe suites failed" >&3' ERR
           exec >/dev/null 2>&1
+          trap 'rc=$?; printf "::error::Showcase suites failed exit=%d step=0 module=0 line=0 column=0\n" "$rc" >&3' ERR
           unset GITHUB_ACTIONS
-          bash demo/js/scripts/test_guest.sh 3>&-
+          report="$(mktemp)"
+          trap 'rm -f -- "$report"' EXIT
+          if bash demo/js/scripts/test_guest.sh >"$report" 2>&1 3>&-; then
+            exit 0
+          else
+            rc=$?
+          fi
+
+          # Only a tracked test module and numeric source position can leave the runner.
+          location="$(SHOWCASE_ROOT="$PWD" LC_ALL=C awk '
+            FILENAME == ARGV[1] {
+              if ($0 ~ /^demo\/js\/tests\/[A-Za-z0-9_-][A-Za-z0-9_.-]*\.ts$/ && modules < 999) moduleId[$0] = ++modules
+              next
+            }
+            {
+              gsub(/\033\[[0-9;]*[A-Za-z]/, "")
+              sub(/\r$/, "")
+            }
+            /^test_guest: [A-Za-z0-9 ()&-]+$/ {
+              if (step < 11) step++
+              module = line = column = errorContext = 0
+              next
+            }
+            /^[ \t]*(error:|AssertionError([ \t]+\[[A-Z_]+\])?:|code:[ \t]*["\047]ERR_ASSERTION["\047])/ {
+              errorContext = 1
+            }
+            step > 0 && step <= 10 && errorContext && !module && /^[ \t]+at / {
+              prefix = ENVIRON["SHOWCASE_ROOT"] "/demo/js/tests/"
+              if (index($0, prefix)) {
+                site = "demo/js/tests/" substr($0, index($0, prefix) + length(prefix))
+              } else if (match($0, /[ \t(](demo\/js\/)?tests\//)) {
+                site = substr($0, RSTART + 1)
+                if (site ~ /^tests\//) site = "demo/js/" site
+              } else next
+              sub(/\)?[ \t]*$/, "", site)
+              if (site !~ /^[A-Za-z0-9_.\/-]+:[1-9][0-9]*:[1-9][0-9]*$/) next
+              split(site, parts, ":")
+              if (moduleId[parts[1]] && length(parts[2]) <= 6 && length(parts[3]) <= 4) {
+                module = moduleId[parts[1]]
+                line = parts[2]
+                column = parts[3]
+              }
+            }
+            END {
+              printf "step=%d module=%d line=%d column=%d", (step <= 10 ? step : 0), module, line, column
+            }
+          ' <(git ls-files -- demo/js/tests 3>&-) "$report")" || location='step=0 module=0 line=0 column=0'
+          printf '::error::Showcase suites failed exit=%d %s\n' "$rc" "$location" >&3
+          exit "$rc"
 
       - *write_safe_summary
 
