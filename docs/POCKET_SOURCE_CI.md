@@ -47,6 +47,7 @@ The canonical source repository `PocketFlutter/Pocket` defines the source CI and
    - No `actions/cache` or `actions/upload-artifact` steps exist in `pocket-source-ci.yml` or `platform-source-ci.yml`; all temporary directories and diff reports are cleaned up before each job exits.
 4. **Suppressed stdout/stderr and safe step summaries**:
    - Private source commands redirect stdout/stderr via `exec 3>&1; trap 'echo "::error::<Step Name> failed" >&3' ERR; exec >/dev/null 2>&1` and clean up `pocket-source` and temporary directories with `if: always()`.
+   - The native ASan and runtime checks report the failing phase, command exit status, and loop attempt when applicable. A shared classifier emits only fixed categories for sanitizer reports, sanitizer fatal signals, failed tests, compile failures, timeouts, killed commands, and command-launch failures. It can also report Cargo signals 6, 9, or 11. A fatal-signal marker or exit 137 alone does not establish a sanitizer finding or a timeout. Raw logs stay on the runner and are removed when the step exits. The existing core diagnosis keeps its output private.
    - Individual lanes append `- **<lane>**: <status>` and `report-source-status` writes the consolidated outcome table to `$GITHUB_STEP_SUMMARY`.
 5. **Least-privilege source commit status reporting (`POCKET_SOURCE_STATUS_TOKEN`)**:
    - Set `POCKET_SOURCE_STATUS_TOKEN` in the `pocket-source-ci` environment to a fine-grained PAT or GitHub App token scoped **only** to `PocketFlutter/Pocket` with `Commit statuses: Read and write`.

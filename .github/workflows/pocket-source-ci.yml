@@ -386,33 +386,84 @@ jobs:
           ASAN_OPTIONS: "detect_leaks=0:abort_on_error=1:disable_coredump=0"
           ASAN_SYMBOLIZER_PATH: /usr/bin/llvm-symbolizer
           RUST_TEST_NOCAPTURE: "1"
+          NATIVE_FAILURE_CLASSIFIER: &native_failure_classifier |
+            /^==[0-9]+==ERROR: AddressSanitizer:/ || /^SUMMARY: AddressSanitizer:/ { report = 1 }
+            /^(==[0-9]+==)?AddressSanitizer:DEADLYSIGNAL$/ { deadly = 1 }
+            /^test result: FAILED\./ { test_failure = 1 }
+            /^error: could not compile / { compilation = 1 }
+            /^[ \t]*(error: )?process didn.t exit successfully.*signal: 6([ \t]|,|\)|$)/ { signal6 = 1 }
+            /^[ \t]*(error: )?process didn.t exit successfully.*signal: 9([ \t]|,|\)|$)/ { signal9 = 1 }
+            /^[ \t]*(error: )?process didn.t exit successfully.*signal: 11([ \t]|,|\)|$)/ { signal11 = 1 }
+            END {
+              if (report) print "Native failure category=sanitizer-report"
+              if (deadly) print "Native failure category=sanitizer-signal"
+              if (test_failure) print "Native failure category=test-failure"
+              if (compilation) print "Native failure category=compile"
+              if (signal6) print "Native failure cargo-signal=6"
+              if (signal9) print "Native failure cargo-signal=9"
+              if (signal11) print "Native failure cargo-signal=11"
+              if (rc == 124) print "Native failure category=timeout"
+              if (rc == 137) print "Native failure category=killed"
+              if (rc == 125 || rc == 126 || rc == 127) print "Native failure category=command"
+            }
         run: |
           exec 3>&1
-          trap 'echo "::error::Diagnose native memory safety with AddressSanitizer failed" >&3' ERR
+          stage=log-setup
+          trap 'printf "::error::Native ASan stage=%s exit=%d\n" "$stage" "$?" >&3' ERR
           exec >/dev/null 2>&1
           unset GITHUB_ACTIONS
+          test_log=$(mktemp "$RUNNER_TEMP/pocket-native-asan.XXXXXXXX")
+          trap 'rm -f -- "$test_log"' EXIT
+          stage=core-limit
           ulimit -c unlimited
+          stage=core-pattern
           sudo sysctl -w kernel.core_pattern=/tmp/pocket-native-asan-core.%p
+          stage=test-loop
           for attempt in $(seq 1 20); do
-            echo "Native AddressSanitizer ${attempt}/20"
-            timeout --signal=ABRT --kill-after=5s 120s cargo test --locked --manifest-path sdk/native/Cargo.toml --target x86_64-unknown-linux-gnu --lib
+            if timeout --signal=ABRT --kill-after=5s 120s cargo test --locked --manifest-path sdk/native/Cargo.toml --target x86_64-unknown-linux-gnu --lib >"$test_log" 2>&1 3>&-; then
+              continue
+            else
+              rc=$?
+              printf "::error::Native ASan stage=test attempt=%d exit=%d\n" "$attempt" "$rc" >&3
+              awk -v rc="$rc" "$NATIVE_FAILURE_CLASSIFIER" "$test_log" >&3 || :
+              exit "$rc"
+            fi
           done
 
       - name: Test native host and worker runtime
         id: native-tests
         working-directory: pocket-source
+        env:
+          NATIVE_FAILURE_CLASSIFIER: *native_failure_classifier
         run: |
           exec 3>&1
-          trap 'echo "::error::Test native host and worker runtime failed" >&3' ERR
+          stage=log-setup
+          trap 'printf "::error::Native runtime stage=%s exit=%d\n" "$stage" "$?" >&3' ERR
           exec >/dev/null 2>&1
           unset GITHUB_ACTIONS
+          test_log=$(mktemp "$RUNNER_TEMP/pocket-native-runtime.XXXXXXXX")
+          trap 'rm -f -- "$test_log"' EXIT
+          stage=core-limit
           ulimit -c unlimited
+          stage=core-pattern
           sudo sysctl -w kernel.core_pattern=/tmp/pocket-native-core.%p
-          timeout --signal=ABRT --kill-after=5s 60s cargo test --locked --manifest-path sdk/native/Cargo.toml
+          stage=initial
+          if timeout --signal=ABRT --kill-after=5s 60s cargo test --locked --manifest-path sdk/native/Cargo.toml >"$test_log" 2>&1 3>&-; then
+            :
+          else
+            rc=$?
+            printf "::error::Native runtime stage=initial exit=%d\n" "$rc" >&3
+            awk -v rc="$rc" "$NATIVE_FAILURE_CLASSIFIER" "$test_log" >&3 || :
+            exit "$rc"
+          fi
+          stage=stress-loop
           for attempt in $(seq 1 20); do
-            echo "Native parallel teardown stress ${attempt}/20"
-            if ! timeout --signal=ABRT --kill-after=5s 60s cargo test --locked --manifest-path sdk/native/Cargo.toml --lib > /tmp/pocket-native-stress.log 2>&1; then
-              cat /tmp/pocket-native-stress.log
+            if timeout --signal=ABRT --kill-after=5s 60s cargo test --locked --manifest-path sdk/native/Cargo.toml --lib >"$test_log" 2>&1 3>&-; then
+              continue
+            else
+              rc=$?
+              printf "::error::Native runtime stage=stress attempt=%d exit=%d\n" "$attempt" "$rc" >&3
+              awk -v rc="$rc" "$NATIVE_FAILURE_CLASSIFIER" "$test_log" >&3 || :
               exit 1
             fi
           done
