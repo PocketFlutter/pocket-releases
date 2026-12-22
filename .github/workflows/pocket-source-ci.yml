@@ -828,6 +828,7 @@ jobs:
           bun test scripts/tests/package_registry.test.ts -t "official SDK packages deterministically"
 
       - name: Run SDK JS package and toolchain suites
+        id: sdk-js-suites
         working-directory: pocket-source/sdk
         env:
           POCKET_WEB_RUNTIME: ${{ github.workspace }}/pocket-source/sdk/.pocket-build/web-engine/pocket-web.js
@@ -868,18 +869,25 @@ jobs:
             editor/test/preview_idle_mini_app.test.ts \
             editor/test/preview_storage.test.ts \
             editor/test/cloudflare_and_packages_studio.test.ts \
-            "${extra_targets[@]+"${extra_targets[@]}"}" >"$log_file" 2>&1; then
-            cleaned_log="${log_file}.clean"
-            sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' "$log_file" | tr -d '\r' | sed -E 's|^FAILED: .*/pocket-source/|FAILED: |' >"$cleaned_log"
-            grep -E '^Isolated JS suites:|^FAILED:' "$cleaned_log" | head -n 60 >&3 || true
-            grep -E '^\((fail|timeout)\)|^[[:space:]]*(error|Error|AssertionError|SyntaxError|ReferenceError|TypeError|ResolveMessage|TimeoutError):|^[[:space:]]*(Expected|Received):|timed out after [0-9]+ms' "$cleaned_log" | head -n 80 >&3 || true
-            rm -f "$cleaned_log"
+            "${extra_targets[@]+"${extra_targets[@]}"}" >"$log_file" 2>&1 3>&-; then
+            sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' "$log_file" |
+              tr -d '\r' |
+              sed -E 's|^FAILED: .*/pocket-source/|FAILED: |' |
+              LC_ALL=C awk '
+              /^Isolated JS suites: [0-9]+\/[0-9]+ passed$/ && !summary++ { print }
+              /^FAILED: sdk\/(packages\/[A-Za-z0-9_-]+\/test|tests|scripts\/tests|editor\/test)\// {
+                suite = substr($0, 9)
+                if (suite ~ /^([A-Za-z0-9_-][A-Za-z0-9_.-]*\/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.(test|spec)\.[cm]?[jt]sx?$/ && failures++ < 60)
+                  printf "FAILED: %s\n", suite
+              }
+            ' >&3 || true
             rm -f "$log_file"
             false
           fi
           rm -f "$log_file"
 
       - name: Run Showcase guest compilation, ablation, and native probe suites
+        if: ${{ !cancelled() && (steps.sdk-js-suites.outcome == 'success' || steps.sdk-js-suites.outcome == 'failure') }}
         working-directory: pocket-source
         env:
           POCKET_WEB_RUNTIME: ${{ github.workspace }}/pocket-source/sdk/.pocket-build/web-engine/pocket-web.js
@@ -893,7 +901,7 @@ jobs:
           trap 'echo "::error::Run Showcase guest compilation, ablation, and native probe suites failed" >&3' ERR
           exec >/dev/null 2>&1
           unset GITHUB_ACTIONS
-          bash demo/js/scripts/test_guest.sh
+          bash demo/js/scripts/test_guest.sh 3>&-
 
       - *write_safe_summary
 
