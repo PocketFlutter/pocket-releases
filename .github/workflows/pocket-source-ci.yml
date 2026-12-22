@@ -16,6 +16,11 @@ on:
         description: Run only native regressions and the DrawList release ablation
         default: false
         type: boolean
+      draw_list_baseline_sha:
+        description: Optional exact 40-hex canonical main ancestor for a same-runner DrawList comparison
+        required: false
+        default: ""
+        type: string
       run_layout_benchmark:
         description: Run only release layout workloads and mmap ablation benchmark
         default: false
@@ -70,6 +75,7 @@ jobs:
     environment: pocket-source-ci
     outputs:
       source_sha: ${{ steps.gate.outputs.source_sha }}
+      draw_list_baseline_sha: ${{ steps.gate.outputs.draw_list_baseline_sha }}
       source_ref_label: ${{ steps.gate.outputs.source_ref_label }}
       source_mode: ${{ steps.gate.outputs.source_mode }}
       status_context: ${{ steps.gate.outputs.status_context }}
@@ -80,6 +86,7 @@ jobs:
         env:
           SOURCE_SHA: ${{ inputs.source_sha }}
           SOURCE_BRANCH: ${{ inputs.source_branch }}
+          DRAW_LIST_BASELINE_SHA: ${{ inputs.draw_list_baseline_sha }}
           VISUAL_BASELINE_SHA: ${{ inputs.visual_baseline_sha }}
           SOURCE_KEY_AVAILABLE: ${{ secrets.POCKET_SOURCE_SSH_KEY != '' }}
           STATUS_TOKEN_AVAILABLE: ${{ secrets.POCKET_SOURCE_STATUS_TOKEN != '' }}
@@ -102,6 +109,11 @@ jobs:
             exit 1
           fi
           [[ "$SOURCE_SHA" =~ ^[0-9a-fA-F]{40}$ ]] || { echo "::error::Expected a 40-character hexadecimal source SHA"; exit 1; }
+          if [[ -n "$DRAW_LIST_BASELINE_SHA" ]] &&
+             [[ "$RUN_DRAW_LIST_BENCHMARK" != true || ! "$DRAW_LIST_BASELINE_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "::error::draw_list_baseline_sha requires draw-list mode and a 40-character hexadecimal SHA"
+            exit 1
+          fi
           if [[ -n "$VISUAL_BASELINE_SHA" && ! "$VISUAL_BASELINE_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
             echo "::error::Expected a 40-character hexadecimal visual_baseline_sha"
             exit 1
@@ -137,6 +149,7 @@ jobs:
         env:
           SOURCE_SHA: ${{ inputs.source_sha }}
           SOURCE_BRANCH: ${{ inputs.source_branch }}
+          DRAW_LIST_BASELINE_SHA: ${{ inputs.draw_list_baseline_sha }}
           VISUAL_BASELINE_SHA: ${{ inputs.visual_baseline_sha }}
           RUN_DRAW_LIST_BENCHMARK: ${{ inputs.run_draw_list_benchmark }}
           RUN_LAYOUT_BENCHMARK: ${{ inputs.run_layout_benchmark }}
@@ -169,6 +182,16 @@ jobs:
               exit 1
             fi
           fi
+          draw_list_baseline="${DRAW_LIST_BASELINE_SHA,,}"
+          if [[ -n "$draw_list_baseline" ]]; then
+            if [[ "$draw_list_baseline" == "$expected" ||
+                  "$(git rev-parse --verify "${draw_list_baseline}^{commit}" 2>/dev/null)" != "$draw_list_baseline" ]] ||
+               ! git merge-base --is-ancestor "$draw_list_baseline" refs/remotes/origin/main >/dev/null 2>&1 ||
+               ! git merge-base --is-ancestor "$draw_list_baseline" "$expected" >/dev/null 2>&1; then
+              echo "::error::draw_list_baseline_sha must be a distinct candidate ancestor reachable from canonical source main"
+              exit 1
+            fi
+          fi
           if [[ "$RUN_DRAW_LIST_BENCHMARK" == true ]]; then
             source_mode="draw-list-benchmark"
             status_context="pocket-releases/draw-list-benchmark"
@@ -184,6 +207,7 @@ jobs:
           fi
           {
             printf 'source_sha=%s\n' "$expected"
+            printf 'draw_list_baseline_sha=%s\n' "$draw_list_baseline"
             printf 'source_ref_label=%s\n' "$ref_label"
             printf 'source_mode=%s\n' "$source_mode"
             printf 'status_context=%s\n' "$status_context"
@@ -1894,7 +1918,7 @@ jobs:
     needs: verify-source
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.run_draw_list_benchmark
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: ${{ inputs.draw_list_baseline_sha != '' && 60 || 30 }}
     environment: pocket-source-ci
     steps:
       - *validate_source_inputs
@@ -1976,6 +2000,105 @@ jobs:
             printf '    test result: ok. %s passed; 0 failed; %s ignored; 0 measured; %s filtered out; finished in %s\n' "$passed" "$ignored" "$filtered" "$elapsed"
             printf '    DrawList ablation: %s reused vs %s regenerated frames, %s vs %s µs total\n' "$reused_frames" "$regenerated_frames" "$reused_us" "$regenerated_us"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Compare retained DrawList on the same runner
+        if: ${{ success() && needs.verify-source.outputs.draw_list_baseline_sha != '' }}
+        working-directory: pocket-source
+        env:
+          SOURCE_SHA: ${{ needs.verify-source.outputs.source_sha }}
+          DRAW_LIST_BASELINE_SHA: ${{ needs.verify-source.outputs.draw_list_baseline_sha }}
+        run: |
+          exec 3>&1
+          stage="initialize"
+          trap 'printf "::error::Same-runner DrawList failed at %s\n" "$stage" >&3' ERR
+          exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
+          paired_dir="$RUNNER_TEMP/pocket-draw-list-paired"
+          mkdir "$paired_dir"
+          trap 'rm -rf -- "$paired_dir"' EXIT
+          for variant in baseline candidate; do
+            stage="archive $variant"
+            sha="$SOURCE_SHA"
+            if [[ "$variant" == baseline ]]; then
+              sha="$DRAW_LIST_BASELINE_SHA"
+            fi
+            mkdir "$paired_dir/$variant"
+            git archive --format=tar "$sha" | tar -xf - -C "$paired_dir/$variant"
+          done
+          stage="verify matching benchmark source"
+          benchmark_path="sdk/native/src/smoke_tests/retained_draw_list.rs"
+          baseline_benchmark="$paired_dir/baseline/$benchmark_path"
+          candidate_benchmark="$paired_dir/candidate/$benchmark_path"
+          [[ -f "$baseline_benchmark" && ! -L "$baseline_benchmark" &&
+             -f "$candidate_benchmark" && ! -L "$candidate_benchmark" ]]
+          cmp -s -- "$baseline_benchmark" "$candidate_benchmark"
+          for variant in baseline candidate; do
+            stage="prepare $variant"
+            (cd "$paired_dir/$variant/sdk" && python3 scripts/prepare_upstream.py)
+          done
+          stage="benchmark"
+          python3 - "$paired_dir" >&3 <<'PY'
+          import os
+          from pathlib import Path
+          import re
+          from statistics import median
+          import subprocess
+          import sys
+
+          root = Path(sys.argv[1])
+          stats = re.compile(r"DrawList ablation: 40 reused vs 40 regenerated frames, ([1-9][0-9]{0,14}) vs ([1-9][0-9]{0,14}) µs total")
+
+          def fail(message):
+              print(f"::error::Same-runner DrawList {message}")
+              raise SystemExit(1)
+
+          def sample(variant, phase):
+              command = ["cargo", "test", "--locked", "--release", "--manifest-path",
+                         "sdk/native/Cargo.toml", "--lib", "retained_draw_list", "--",
+                         "--test-threads=1", "--show-output"]
+              try:
+                  result = subprocess.run(command, cwd=root / variant,
+                                          env={**os.environ, "CARGO_TARGET_DIR": str(root / f"{variant}-target")},
+                                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                          encoding="utf-8", errors="replace", check=True)
+              except (OSError, subprocess.CalledProcessError):
+                  fail(f"command failed during {phase} for {variant}")
+              rows = [line for line in result.stdout.splitlines() if line.startswith("DrawList ablation:")]
+              match = stats.fullmatch(rows[0]) if len(rows) == 1 else None
+              if not match:
+                  fail(f"statistics invalid during {phase} for {variant}")
+              return tuple(map(int, match.groups()))
+
+          baseline, candidate = "baseline", "candidate"
+          pool = {baseline: [], candidate: []}
+          for variant in pool:
+              sample(variant, "warmup")
+          for index in range(9):
+              first, second = (baseline, candidate) if index % 2 == 0 else (candidate, baseline)
+              for variant in (first, second, second, first):
+                  pool[variant].append(sample(variant, f"round {index + 1}"))
+          if any(len(rows) != 18 for rows in pool.values()):
+              fail("sample count invalid")
+          base_reused, base_regenerated = map(median, zip(*pool[baseline]))
+          cand_reused, cand_regenerated = map(median, zip(*pool[candidate]))
+          delta = cand_reused - base_reused
+          regressed = delta > 25 and delta > base_reused * 0.25
+          report = "\n\n".join([
+              "### Same-runner DrawList comparison (18 samples per variant, 40 frames per sample)",
+              f"Reused median: {base_reused:.1f} to {cand_reused:.1f} µs",
+              f"Regenerated median: {base_regenerated:.1f} to {cand_regenerated:.1f} µs",
+              "Result: regression" if regressed else "Result: pass",
+          ])
+          print(report)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("\n" + report + "\n")
+          if regressed:
+              fail("reuse exceeded both regression thresholds")
+          PY
+
+      - name: Remove same-runner DrawList temporary trees
+        if: ${{ always() && needs.verify-source.outputs.draw_list_baseline_sha != '' }}
+        run: rm -rf -- "$RUNNER_TEMP/pocket-draw-list-paired" >/dev/null 2>&1
 
       - *write_safe_summary
 
