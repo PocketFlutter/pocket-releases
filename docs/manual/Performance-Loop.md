@@ -27,6 +27,8 @@ npm run probe -- --width=360 --height=600 --hotspots=60 --tap=180,524
 - 从 `nativeTiming.status` 和样本数确认数据可用。对照 JS 执行、布局和 DrawOps 构造等阶段。用 `resource`、`region`、`meanAreaRatio` 和变化次数找大面积变化的图层。矩形面积只用来确定排查顺序。
 - Web 重现慢操作后，在帧回调之外读 `(await runtime.stats()).frameProfile`。连续采集至少 120 个成功帧，再比较 `webAdvance`（逻辑和布局）、`text`（字形遮罩）、`webPresent`（生成画面）、`pixelCopy`（像素拷贝）和 `upload`（提交画布）。
 - 支持同帧字段的 SDK 可以用 `worstFrame.stagesMs` 解释一次最慢的推进，结合 `overBudgetFrames` 看影响范围。用 `input.worstFrame` 对应排队最久的输入和消费该输入的帧。它只统计引擎队列消费的 Web 移动事件，需另测浏览器回调间隔和输入到可见变化。
+- 支持 `frameProfile.input.responseP50Frame` 和 `responseP95Frame` 的 Web SDK 会按最近秩给出两个真实推进帧。先核对 `input.sampleCount`，再读各自的帧号、`inputWaitMs`、`totalMs` 和 `stagesMs`。排队从最新一条合并后的移动进入宿主队列开始，到消费它的推进开始为止。`responseMs` 是该帧的等待加推进时间。同值按帧号排序。当前没有已消费样本时返回空值，较早的 SDK 可能省略字段。发布可用性以实际运行时返回和发布说明为准。
+- 用相同的真实指针轨迹和画面判据，分别记录输入到首次可见移动、输入到进入目标位置容差的时间。将对应测试轮次与 SDK 的同帧明细对照，分别排查排队和推进内的阶段。若无法关联到同一次输入和输出，只并列报告两组观测。浏览器收到输入前的等待、画布提交后的合成和显示另测。可以比较两版同一指标的 P95。不要用不同阶段的独立分位数做加减来推算整帧耗时或缺测的阶段。
 - 字段缺失、样本数为零或探针报告不支持时，记录缺失原因。不要把各阶段的独立 p95 相加。换场景或 DPR 后重新采样。若要保持内容完全一致，固定输入和画质，只更换待测实现。
 
 ### 从慢帧定位到具体图层
