@@ -1389,7 +1389,7 @@ jobs:
               failed=1
             fi
             printf 'Vector tests suite=%s exit=%d\n' "$suite" "$rc" >&3
-            awk -v rc="$rc" '
+            awk -v rc="$rc" -v suite="$suite" '
               /^error\[E[0-9][0-9][0-9][0-9]\]/ {
                 code = substr($0, 7, 5)
                 if (rc && codes < 4 && !seen[code]++) {
@@ -1440,6 +1440,8 @@ jobs:
                 match($0, /signal: (6|9|11)([^0-9]|$)/)
                 signal = substr($0, RSTART + 8, RLENGTH - 8) + 0
               }
+              rc && suite == "core-vector" && /^test ([[:alnum:]_]+::)*continuous_font_size[^[:space:]]* \.\.\. FAILED$/ { font_size = 1 }
+              rc && suite == "core-vector" && /^test ([[:alnum:]_]+::)*world_transform[^[:space:]]* \.\.\. FAILED$/ { transform = 1 }
               /^test result: (ok|FAILED)\. [0-9]+ passed; [0-9]+ failed; [0-9]+ ignored;/ {
                 summaries++
                 passed += $4
@@ -1459,6 +1461,8 @@ jobs:
                   if (macro) print "Vector compiler category=macro"
                   if (file) print "Vector compiler category=file"
                   if (process_exit) print "Vector execution error=process-exit"
+                  if (font_size) print "Vector test category=font-size"
+                  if (transform) print "Vector test category=transform"
                   if (signal) printf "Vector execution signal=%d\n", signal
                 }
                 if (rc && dev_dependencies) print "Vector Cargo error=dev-dependencies"
@@ -1470,7 +1474,7 @@ jobs:
           }
           stage=rust-tests
           run_vector_tests native-vector cargo test --locked --manifest-path sdk/native/Cargo.toml --lib vector
-          run_vector_tests core-vector cargo test --locked --manifest-path sdk/native/Cargo.toml -p pocketjs-core --lib vector
+          run_vector_tests core-vector cargo test --locked --manifest-path sdk/native/Cargo.toml -p pocketjs-core --lib -- vector continuous_font_size world_transform
           run_vector_tests draw-ops cargo test --locked --manifest-path sdk/native/Cargo.toml -p pocket-draw-ops
           run_vector_tests present cargo test --locked --manifest-path sdk/native/Cargo.toml -p pocket-present --lib
           run_vector_tests raster cargo test --locked --manifest-path sdk/native/Cargo.toml -p pocket-raster --lib
