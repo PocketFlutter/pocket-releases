@@ -721,12 +721,14 @@ jobs:
 
       - *verify_pinned_checkout
 
-      - uses: actions/setup-node@v7
+      - &js_setup_node
+        uses: actions/setup-node@v7
         with:
           node-version: 24
           package-manager-cache: false
 
-      - uses: oven-sh/setup-bun@v2
+      - &js_setup_bun
+        uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.3.9
 
@@ -744,7 +746,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y patch llvm lld iproute2 net-tools lsof procps
 
-      - name: Prepare pinned PocketJS upstream
+      - &js_prepare_pocketjs
+        name: Prepare pinned PocketJS upstream
         working-directory: pocket-source/sdk
         run: |
           exec 3>&1
@@ -754,7 +757,8 @@ jobs:
           python3 scripts/prepare_upstream.py
           bun install --frozen-lockfile --cwd .cache/pocketjs
 
-      - name: Install SDK JS dependencies
+      - &js_install_sdk
+        name: Install SDK JS dependencies
         working-directory: pocket-source/sdk
         run: |
           exec 3>&1
@@ -828,7 +832,8 @@ jobs:
           done
           exit "$failed"
 
-      - name: Install Chromium for browser regression tests
+      - &js_install_chromium
+        name: Install Chromium for browser regression tests
         working-directory: pocket-source/sdk
         run: |
           exec 3>&1
@@ -857,7 +862,8 @@ jobs:
           unset GITHUB_ACTIONS
           bun install --ignore-scripts
 
-      - name: Build native probe and bytecode compiler
+      - &js_build_native_probe
+        name: Build native probe and bytecode compiler
         working-directory: pocket-source
         run: |
           exec 3>&1
@@ -939,7 +945,7 @@ jobs:
       - name: Run SDK JS package and toolchain suites
         id: sdk-js-suites
         working-directory: pocket-source/sdk
-        env:
+        env: &sdk_js_suite_env
           POCKET_WEB_RUNTIME: ${{ github.workspace }}/pocket-source/sdk/.pocket-build/web-engine/pocket-web.js
           POCKET_WEB_ENGINE: ${{ github.workspace }}/pocket-source/sdk/.pocket-build/web-engine/pocketjs.wasm
           POCKET_SOURCE_BUILD: "1"
@@ -951,7 +957,7 @@ jobs:
           trap 'echo "::error::Run SDK JS package and toolchain suites failed" >&3' ERR
           exec >/dev/null 2>&1
           unset GITHUB_ACTIONS
-          log_file="/tmp/sdk-js-suites.log"
+          log_file="$RUNNER_TEMP/pocket-sdk-js-suites.log"
           extra_targets=()
           for candidate in packages/pocket_remote_log/test editor/test/remote_log.test.ts; do
             if [[ -e "$candidate" ]]; then
@@ -990,10 +996,113 @@ jobs:
                   printf "FAILED: %s\n", suite
               }
             ' >&3 || true
-            rm -f "$log_file"
             false
           fi
           rm -f "$log_file"
+
+      - name: Locate failures in allowlisted glass suites
+        if: ${{ !cancelled() && steps.sdk-js-suites.outcome == 'failure' }}
+        working-directory: pocket-source/sdk
+        env: *sdk_js_suite_env
+        run: &glass_diagnostic |
+          python3 -I - 2>/dev/null <<'PY' || true
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import tempfile
+
+          # Stable public IDs. Files and all unfiltered child output stay on the runner.
+          suites = {
+              1: "tests/liquid_glass_webgl_optics.test.ts",
+              3: "tests/liquid_glass_uiui_webgl.test.ts",
+              6: "tests/liquid_glass_uiui_native.test.ts",
+              7: "tests/liquid_glass_uiui_selection.test.ts",
+              9: "tests/liquid_glass_one_verb_visual.test.ts",
+          }
+          sources = {
+              **suites,
+              2: "editor/test/preview_liquid_glass.test.ts",
+              4: "tests/uiui_control_scene.ts",
+              5: "tests/uiui_ipr_reference.ts",
+              8: "tests/uiui_native_probe.ts",
+              10: "editor/test/preview_one_verb_visual_acceptance.test.ts",
+              11: "packages/pocket_liquid_glass/test/uiui_native_interaction.ts",
+          }
+          root = pathlib.Path.cwd()
+          temp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          patterns = {
+              number: re.compile(
+                  rb"(?:^|[ (])(?:file://)?(?:"
+                  + re.escape(os.fsencode(root / name)) + rb"|(?:\./)?"
+                  + re.escape(name.encode("ascii"))
+                  + rb"):([1-9][0-9]{0,3}):([1-9][0-9]{0,3})(?=$|[ )\r\n])"
+              )
+              for number, name in sources.items()
+          }
+
+          def report(suite, log):
+              seen = set()
+              for entry in log:
+                  entry = re.sub(rb"\x1b\[[0-9;]*m", b"", entry)
+                  if not entry.lstrip().startswith(b"at "):
+                      continue
+                  for number, pattern in patterns.items():
+                      match = pattern.search(entry)
+                      if not match:
+                          continue
+                      position = (number, int(match[1]), int(match[2]))
+                      if position not in seen:
+                          print("Glass suite=%d source=%d line=%d column=%d" % (suite, *position))
+                          seen.add(position)
+                      break
+                  if len(seen) == 3:
+                      break
+              if not seen:
+                  print("Glass suite=%d source=0 line=0 column=0" % suite)
+
+          def rerun(number, environment):
+              test = root / suites[number]
+              if not test.is_file():
+                  return
+              with tempfile.TemporaryFile(dir=temp) as log:
+                  try:
+                      result = subprocess.run(
+                          ["bun", "test", "--timeout", "60000", str(test)],
+                          env=environment, stdout=log, stderr=subprocess.STDOUT, timeout=90,
+                      )
+                  except OSError:
+                      return
+                  except subprocess.TimeoutExpired:
+                      pass
+                  else:
+                      if not result.returncode:
+                          return
+                  log.seek(0)
+                  report(number, log)
+
+          # A diagnostic child cannot write to a GitHub summary or command file.
+          allowed = ("HOME", "PATH", "CI", "POCKET_SOURCE_BUILD", "POCKET_BYTECODE_BIN",
+                     "POCKET_NATIVE_PROBE", "POCKET_REQUIRE_REAL", "POCKET_WEB_ENGINE", "POCKET_WEB_RUNTIME")
+          isolated = {name: os.environ[name] for name in allowed if name in os.environ}
+          if os.environ.get("GLASS_DIAGNOSTIC_CAPTURE") == "1":
+              capture_log = temp / "pocket-uiui-test.log"
+              if os.environ.get("GLASS_CAPTURE_OUTCOME") == "failure" and capture_log.is_file():
+                  with capture_log.open("rb") as log:
+                      report(3, log)
+              for number in (1, 9, 7, 6):
+                  rerun(number, isolated)
+          else:
+              suite_log = temp / "pocket-sdk-js-suites.log"
+              try:
+                  with suite_log.open("rb") as log:
+                      failures = {line.rstrip() for line in log if line.startswith(b"FAILED: ")}
+                  for number, name in suites.items():
+                      if ("FAILED: sdk/" + name).encode("ascii") in failures:
+                          rerun(number, isolated)
+              finally:
+                  suite_log.unlink(missing_ok=True)
+          PY
 
       - name: Run Showcase guest compilation, ablation, and native probe suites
         if: ${{ !cancelled() && (steps.sdk-js-suites.outcome == 'success' || steps.sdk-js-suites.outcome == 'failure') }}
@@ -2359,8 +2468,13 @@ jobs:
     needs: verify-source
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.capture_uiui_glass
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 30
     environment: pocket-source-ci
+    env:
+      POCKET_SOURCE_BUILD: "1"
+      POCKET_BYTECODE_BIN: ${{ github.workspace }}/pocket-source/sdk/native/target/release/pocketjs_bytecode
+      POCKET_NATIVE_PROBE: ${{ github.workspace }}/pocket-source/sdk/native/target/release/pocket_probe
+      POCKET_REQUIRE_REAL: "1"
     steps:
       - *validate_source_inputs
 
@@ -2368,49 +2482,29 @@ jobs:
 
       - *verify_pinned_checkout
 
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.3.9
+      - *js_setup_node
 
-      - name: Install locked Playwright Chromium and PNG validator
-        working-directory: pocket-source/sdk
+      - *js_setup_bun
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.1
+
+      - name: Install PNG validator and upstream patch tool
         run: |
           exec 3>&1
-          trap 'echo "::error::Install locked Playwright Chromium and PNG validator failed" >&3' ERR
+          trap 'echo "::error::Install PNG validator and upstream patch tool failed" >&3' ERR
           exec >/dev/null 2>&1
-          unset GITHUB_ACTIONS
-          deps="$(mktemp -d "$RUNNER_TEMP/pocket-uiui-deps.XXXXXXXX")"
-          trap 'rm -rf -- "$deps"' EXIT
-          python3 -I - "$deps" <<'PY'
-          import json
-          import pathlib
-          import sys
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-pil patch
 
-          source = json.loads(pathlib.Path("package-lock.json").read_text())
-          packages = source["packages"]
-          playwright = packages["node_modules/playwright"]
-          assert playwright["version"] == packages["node_modules/playwright-core"]["version"]
-          assert "integrity" in playwright and "integrity" in packages["node_modules/playwright-core"]
-          manifest = {"name": "pocket-uiui-capture", "version": "1.0.0",
-                      "dependencies": {"playwright": playwright["version"]}}
-          minimal = {"": manifest}
-          for name in ("playwright", "playwright-core", "fsevents"):
-              key = f"node_modules/{name}"
-              if key in packages:
-                  minimal[key] = packages[key]
-          dest = pathlib.Path(sys.argv[1])
-          (dest / "package.json").write_text(json.dumps(manifest))
-          (dest / "package-lock.json").write_text(json.dumps({
-              "name": manifest["name"], "version": manifest["version"],
-              "lockfileVersion": source["lockfileVersion"], "requires": True, "packages": minimal,
-          }))
-          PY
-          npm ci --prefix "$deps" --ignore-scripts --omit=optional --no-audit --no-fund
-          test ! -e node_modules
-          test ! -L node_modules
-          mv -- "$deps/node_modules" node_modules
-          node ./node_modules/playwright/cli.js install --with-deps chromium
-          sudo apt-get install -y --no-install-recommends python3-pil
+      - *js_prepare_pocketjs
+
+      - *js_install_sdk
+
+      - *js_install_chromium
+
+      - *js_build_native_probe
 
       - name: Prepare isolated UiUi capture directory
         id: capture-dir
@@ -2419,36 +2513,22 @@ jobs:
           printf 'path=%s\n' "$capture_dir" >> "$GITHUB_OUTPUT"
 
       - name: Render and check the synthetic UiUi glass fixtures
+        id: render-uiui
         working-directory: pocket-source/sdk
         env:
           CAPTURE_DIR: ${{ steps.capture-dir.outputs.path }}
         run: |
-          log_file="$(mktemp "$RUNNER_TEMP/pocket-uiui-test.XXXXXXXX")"
-          trap 'rm -f -- "$log_file"' EXIT
+          if [[ ! -f tests/uiui_control_scene.ts ]]; then
+            echo "::error::The selected source revision lacks the synthetic guest controls fixture"
+            exit 1
+          fi
           rc=0
           env -i HOME="$HOME" PATH="$PATH" CI=true POCKET_UIUI_CAPTURE_DIR="$CAPTURE_DIR" \
-            bun test ./tests/liquid_glass_uiui_webgl.test.ts >"$log_file" 2>&1 || rc=$?
+            POCKET_SOURCE_BUILD="$POCKET_SOURCE_BUILD" POCKET_BYTECODE_BIN="$POCKET_BYTECODE_BIN" \
+            POCKET_NATIVE_PROBE="$POCKET_NATIVE_PROBE" POCKET_REQUIRE_REAL="$POCKET_REQUIRE_REAL" \
+            bun test --timeout 60000 ./tests/liquid_glass_uiui_webgl.test.ts >"$RUNNER_TEMP/pocket-uiui-test.log" 2>&1 || rc=$?
           if [[ "$rc" -ne 0 ]]; then
             echo "::error::UiUi fixture assertions or rendering failed (exit=$rc)"
-            python3 -I - "$log_file" <<'PY' 2>/dev/null || true
-          import re
-          import sys
-
-          pattern = re.compile(rb"(?:^|[/\\])liquid_glass_uiui_webgl\.test\.ts:([1-9][0-9]{0,3}):([1-9][0-9]{0,3})\b")
-          seen = set()
-          with open(sys.argv[1], "rb") as log:
-              for entry in log:
-                  if not entry.lstrip().startswith(b"at "):
-                      continue
-                  match = pattern.search(entry)
-                  if match:
-                      position = tuple(map(int, match.groups()))
-                      if position not in seen:
-                          print("UiUi fixture stack line=%d column=%d" % position)
-                          seen.add(position)
-                      if len(seen) == 3:
-                          break
-          PY
           fi
           printf -- '- **UiUi synthetic glass fixture**: exit=%d\n' "$rc" >> "$GITHUB_STEP_SUMMARY"
           exit "$rc"
@@ -2533,9 +2613,17 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      - name: Locate failures in allowlisted glass suites
+        if: ${{ !cancelled() && (steps.render-uiui.outcome == 'success' || steps.render-uiui.outcome == 'failure') }}
+        working-directory: pocket-source/sdk
+        env:
+          GLASS_DIAGNOSTIC_CAPTURE: "1"
+          GLASS_CAPTURE_OUTCOME: ${{ steps.render-uiui.outcome }}
+        run: *glass_diagnostic
+
       - name: Remove raw and sanitized UiUi captures
         if: always()
-        run: rm -rf -- "$RUNNER_TEMP"/pocket-uiui-capture.* "$RUNNER_TEMP"/pocket-uiui-public.* "$RUNNER_TEMP"/pocket-uiui-test.* "$RUNNER_TEMP"/pocket-uiui-deps.*
+        run: rm -rf -- "$RUNNER_TEMP"/pocket-uiui-capture.* "$RUNNER_TEMP"/pocket-uiui-public.* "$RUNNER_TEMP"/pocket-uiui-test.log
 
       - *cleanup_source
 
