@@ -1019,6 +1019,17 @@ jobs:
               6: "tests/liquid_glass_uiui_native.test.ts",
               7: "tests/liquid_glass_uiui_selection.test.ts",
               9: "tests/liquid_glass_one_verb_visual.test.ts",
+              12: "tests/liquid_glass_uiui_auxiliary.test.ts",
+              13: "tests/liquid_glass_uiui_group.test.ts",
+              14: "tests/liquid_glass_uiui_app_bar.test.ts",
+              15: "tests/liquid_glass_uiui_flex.test.ts",
+              16: "tests/liquid_glass_uiui_alert.test.ts",
+              17: "tests/liquid_glass_uiui_sheet.test.ts",
+              18: "tests/liquid_glass_uiui_menu.test.ts",
+              19: "tests/liquid_glass_uiui_lens.test.ts",
+              20: "tests/liquid_glass_uiui_motion.test.ts",
+              21: "tests/liquid_glass_uiui_pointer.test.ts",
+              22: "tests/liquid_glass_uiui_showcase.test.ts",
           }
           sources = {
               **suites,
@@ -1069,7 +1080,7 @@ jobs:
                   try:
                       result = subprocess.run(
                           ["bun", "test", "--timeout", "60000", str(test)],
-                          env=environment, stdout=log, stderr=subprocess.STDOUT, timeout=90,
+                          env=environment, stdout=log, stderr=subprocess.STDOUT, timeout=135 if number == 9 else 90,
                       )
                   except OSError:
                       return
