@@ -1287,9 +1287,62 @@ jobs:
           test_status=0
           flutter test --no-pub --concurrency=1 --timeout 3m --reporter json test/open_platform_real_host_ffi_test.dart >"$log" 2>&1 || test_status=$?
           summary_ok=0
-          python3 - "$log" >&3 <<'PY' || summary_ok=$?
+          python3 -I - "$log" "$test_status" >&3 <<'PY' || summary_ok=$?
+          from itertools import islice
           import json
+          import re
           import sys
+
+          def track_checkpoint(event, phases, checkpoints):
+              test_id = event.get("testID")
+              valid_id = type(test_id) is int and test_id >= 0
+              if event.get("type") == "print":
+                  message = event.get("message")
+                  if valid_id and isinstance(message, str):
+                      match = re.fullmatch(r"POCKET_HOST_PHASE ([1-9]|1[0-9]|20)", message)
+                      if match:
+                          phase = int(match[1])
+                          group = (phase > 2) + (phase > 12) + (phase > 17)
+                          phases.setdefault(test_id, [0, 0, 0, 0])[group] = phase
+              elif event.get("type") == "testDone":
+                  reached = phases.pop(test_id, None) if valid_id else None
+                  if len(checkpoints) < 2 and not (event.get("hidden") or event.get("skipped") or
+                                                    event.get("result") == "success"):
+                      checkpoints.append(tuple(reached or (0, 0, 0, 0)))
+
+          def checkpoint_records(phases, checkpoints, suite_failed):
+              if suite_failed:
+                  yield from (("failure", values) for values in checkpoints)
+                  yield from (("incomplete", tuple(values)) for values in islice(phases.values(), 2 - len(checkpoints)))
+
+          def check_parser():
+              phases, checkpoints = {}, []
+              samples = [(0, f"POCKET_HOST_PHASE {phase}") for phase in (1, 3, 11, 13, 17, 18, 20)]
+              for test_id, message in samples + [(2, "POCKET_HOST_PHASE 2"),
+                                       (0, "POCKET_HOST_PHASE 21"), (0, "POCKET_HOST_PHASE 0"),
+                                       (0, "POCKET_HOST_PHASE 01"), (0, "POCKET_HOST_PHASE 2\n"),
+                                       (0, "prefix POCKET_HOST_PHASE 3"), (0, 17),
+                                       (True, "POCKET_HOST_PHASE 4"), (-1, "POCKET_HOST_PHASE 5"),
+                                       ("0", "POCKET_HOST_PHASE 6"), (0.0, "POCKET_HOST_PHASE 7")]:
+                  track_checkpoint({"type": "print", "testID": test_id, "message": message}, phases, checkpoints)
+              if phases != {0: [1, 11, 17, 20], 2: [2, 0, 0, 0]}:
+                  return False
+              for test_id, fields in [(3, {"hidden": True}), (4, {"skipped": True}), (5, {"result": "success"})]:
+                  track_checkpoint({"type": "print", "testID": test_id, "message": "POCKET_HOST_PHASE 8"}, phases, checkpoints)
+                  track_checkpoint({"type": "testDone", "testID": test_id, **fields}, phases, checkpoints)
+              track_checkpoint({"type": "testDone", "testID": 0}, phases, checkpoints)
+              track_checkpoint({"type": "print", "testID": 6, "message": "POCKET_HOST_PHASE 12"}, phases, checkpoints)
+              mixed = list(checkpoint_records(phases, checkpoints, True))
+              if mixed != [("failure", (1, 11, 17, 20)), ("incomplete", (2, 0, 0, 0))] or list(checkpoint_records(phases, checkpoints, False)):
+                  return False
+              for test_id in [1, 2, 6]:
+                  track_checkpoint({"type": "testDone", "testID": test_id}, phases, checkpoints)
+              return not phases and checkpoints == [(1, 11, 17, 20), (0, 0, 0, 0)]
+
+          if not check_parser():
+              print("Host checkpoint parser self-check failed")
+              sys.exit(1)
+          print("Host checkpoint parser self-check passed")
 
           passed = skipped = failed = 0
           categories = {
@@ -1305,7 +1358,8 @@ jobs:
               "StateError": "state error",
               "FormatException": "format exception",
               "PocketPackageException": "package store exception",
-              "closeOpenPlatformRealHost": "host close hang",
+              "closeOpenPlatformRealHost": "host close context",
+              "Open platform host sessions did not close": "host sessions did not close",
               "captureRepaintBoundary": "repaint boundary capture",
               "mountOpenPlatformRealHost": "host mount",
               "waitForHostInstanceText": "wait host instance text",
@@ -1319,6 +1373,7 @@ jobs:
               "is still pending": "pending timer",
           }
           matched = set()
+          phases, checkpoints = {}, []
           with open(sys.argv[1], encoding="utf-8", errors="replace") as events:
               for line in events:
                   matched.update(label for key, label in categories.items() if key in line)
@@ -1326,7 +1381,10 @@ jobs:
                       event = json.loads(line)
                   except json.JSONDecodeError:
                       continue
-                  if not isinstance(event, dict) or event.get("type") != "testDone" or event.get("hidden"):
+                  if not isinstance(event, dict):
+                      continue
+                  track_checkpoint(event, phases, checkpoints)
+                  if event.get("type") != "testDone" or event.get("hidden"):
                       continue
                   if event.get("skipped"):
                       skipped += 1
@@ -1335,9 +1393,12 @@ jobs:
                   else:
                       failed += 1
           print(f"Open platform P0.4 real-host suite: {passed} passed, {skipped} skipped, {failed} failed")
-          if passed < 2 or skipped > 0 or failed > 0:
+          summary_failed = passed < 2 or skipped > 0 or failed > 0
+          if summary_failed:
               print(f"Redacted failure categories: {', '.join(sorted(matched)) or 'unclassified'}")
-          sys.exit(not (passed >= 2 and skipped == 0 and failed == 0))
+          for result, (body, sessions, cleanup, teardown) in checkpoint_records(phases, checkpoints, summary_failed or int(sys.argv[2]) != 0):
+              print(f"Host test checkpoints {result} body={body} sessions={sessions} cleanup={cleanup} teardown={teardown}")
+          sys.exit(summary_failed)
           PY
           if [[ "$summary_ok" == 0 && "$test_status" == 0 ]]; then
             echo "PASS: Open platform P0.4 real-host acceptance suite" >&3
