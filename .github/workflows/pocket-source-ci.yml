@@ -29,6 +29,10 @@ on:
         description: Run only the Showcase page screenshot comparison
         default: false
         type: boolean
+      capture_uiui_glass:
+        description: Publish the two synthetic UiUi glass fixture PNGs for one day
+        default: false
+        type: boolean
       visual_baseline_sha:
         description: Optional exact 40-hex commit SHA on PocketFlutter/Pocket main for page screenshot pixel comparison
         required: false
@@ -2350,6 +2354,191 @@ jobs:
 
       - *cleanup_source
 
+  uiui-glass-capture:
+    name: uiui-glass-capture
+    needs: verify-source
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.capture_uiui_glass
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    environment: pocket-source-ci
+    steps:
+      - *validate_source_inputs
+
+      - *checkout_source
+
+      - *verify_pinned_checkout
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.9
+
+      - name: Install locked Playwright Chromium and PNG validator
+        working-directory: pocket-source/sdk
+        run: |
+          exec 3>&1
+          trap 'echo "::error::Install locked Playwright Chromium and PNG validator failed" >&3' ERR
+          exec >/dev/null 2>&1
+          unset GITHUB_ACTIONS
+          deps="$(mktemp -d "$RUNNER_TEMP/pocket-uiui-deps.XXXXXXXX")"
+          trap 'rm -rf -- "$deps"' EXIT
+          python3 -I - "$deps" <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          source = json.loads(pathlib.Path("package-lock.json").read_text())
+          packages = source["packages"]
+          playwright = packages["node_modules/playwright"]
+          assert playwright["version"] == packages["node_modules/playwright-core"]["version"]
+          assert "integrity" in playwright and "integrity" in packages["node_modules/playwright-core"]
+          manifest = {"name": "pocket-uiui-capture", "version": "1.0.0",
+                      "dependencies": {"playwright": playwright["version"]}}
+          minimal = {"": manifest}
+          for name in ("playwright", "playwright-core", "fsevents"):
+              key = f"node_modules/{name}"
+              if key in packages:
+                  minimal[key] = packages[key]
+          dest = pathlib.Path(sys.argv[1])
+          (dest / "package.json").write_text(json.dumps(manifest))
+          (dest / "package-lock.json").write_text(json.dumps({
+              "name": manifest["name"], "version": manifest["version"],
+              "lockfileVersion": source["lockfileVersion"], "requires": True, "packages": minimal,
+          }))
+          PY
+          npm ci --prefix "$deps" --ignore-scripts --omit=optional --no-audit --no-fund
+          test ! -e node_modules
+          test ! -L node_modules
+          mv -- "$deps/node_modules" node_modules
+          node ./node_modules/playwright/cli.js install --with-deps chromium
+          sudo apt-get install -y --no-install-recommends python3-pil
+
+      - name: Prepare isolated UiUi capture directory
+        id: capture-dir
+        run: |
+          capture_dir="$(mktemp -d "$RUNNER_TEMP/pocket-uiui-capture.XXXXXXXX")"
+          printf 'path=%s\n' "$capture_dir" >> "$GITHUB_OUTPUT"
+
+      - name: Render and check the synthetic UiUi glass fixtures
+        working-directory: pocket-source/sdk
+        env:
+          CAPTURE_DIR: ${{ steps.capture-dir.outputs.path }}
+        run: |
+          log_file="$(mktemp "$RUNNER_TEMP/pocket-uiui-test.XXXXXXXX")"
+          trap 'rm -f -- "$log_file"' EXIT
+          rc=0
+          env -i HOME="$HOME" PATH="$PATH" CI=true POCKET_UIUI_CAPTURE_DIR="$CAPTURE_DIR" \
+            bun test ./tests/liquid_glass_uiui_webgl.test.ts >"$log_file" 2>&1 || rc=$?
+          if [[ "$rc" -ne 0 ]]; then
+            echo "::error::UiUi fixture assertions or rendering failed (exit=$rc)"
+            python3 -I - "$log_file" <<'PY' 2>/dev/null || true
+          import re
+          import sys
+
+          pattern = re.compile(rb"(?:^|[/\\])liquid_glass_uiui_webgl\.test\.ts:([1-9][0-9]{0,3}):([1-9][0-9]{0,3})\b")
+          seen = set()
+          with open(sys.argv[1], "rb") as log:
+              for entry in log:
+                  if not entry.lstrip().startswith(b"at "):
+                      continue
+                  match = pattern.search(entry)
+                  if match:
+                      position = tuple(map(int, match.groups()))
+                      if position not in seen:
+                          print("UiUi fixture stack line=%d column=%d" % position)
+                          seen.add(position)
+                      if len(seen) == 3:
+                          break
+          PY
+          fi
+          printf -- '- **UiUi synthetic glass fixture**: exit=%d\n' "$rc" >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+
+      - name: Admit only the two sanitized synthetic PNGs
+        id: public-png
+        if: ${{ !cancelled() && steps.capture-dir.outcome == 'success' }}
+        env:
+          CAPTURE_DIR: ${{ steps.capture-dir.outputs.path }}
+        run: |
+          exec 3>&1
+          trap 'echo "::error::One or more required synthetic UiUi captures were missing or invalid" >&3' ERR
+          exec >/dev/null 2>&1
+          /usr/bin/python3 -I - <<'PY'
+          import io
+          import os
+          import pathlib
+          import stat
+          import tempfile
+
+          from PIL import Image
+
+          limit = 3 * 1024 * 1024
+          expected = (("materials", "uiui-materials.png", (224, 438)),
+                      ("controls", "uiui-controls.png", (1280, 404)))
+
+          def sanitize(raw, name, size, dest):
+              fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=raw)
+              with os.fdopen(fd, "rb") as source:
+                  info = os.fstat(source.fileno())
+                  if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 0 < info.st_size <= limit:
+                      raise ValueError
+                  data = source.read(limit + 1)
+              if len(data) > limit:
+                  raise ValueError
+              with Image.open(io.BytesIO(data), formats=["PNG"]) as image:
+                  if image.size != size or image.mode not in ("RGB", "RGBA") or getattr(image, "is_animated", False):
+                      raise ValueError
+                  image.verify()
+              with Image.open(io.BytesIO(data), formats=["PNG"]) as image:
+                  image.load()
+                  pixels = Image.frombytes("RGB", size, image.convert("RGB").tobytes())
+                  clean = io.BytesIO()
+                  pixels.save(clean, format="PNG")
+              if clean.tell() > limit:
+                  raise ValueError
+              dest.write_bytes(clean.getvalue())
+
+          public = pathlib.Path(tempfile.mkdtemp(prefix="pocket-uiui-public.", dir=os.environ["RUNNER_TEMP"]))
+          raw = os.open(os.environ["CAPTURE_DIR"], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+          admitted = 0
+          try:
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as outputs:
+                  print(f"path={public}", file=outputs)
+                  for key, name, size in expected:
+                      try:
+                          sanitize(raw, name, size, public / name)
+                      except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+                          continue
+                      print(f"{key}=true", file=outputs)
+                      admitted += 1
+          finally:
+              os.close(raw)
+          raise SystemExit(0 if admitted == len(expected) else 1)
+          PY
+
+      - name: Upload sanitized UiUi material PNG
+        if: ${{ !cancelled() && steps.public-png.outputs.materials == 'true' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: uiui-materials
+          path: ${{ steps.public-png.outputs.path }}/uiui-materials.png
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload sanitized UiUi controls PNG
+        if: ${{ !cancelled() && steps.public-png.outputs.controls == 'true' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: uiui-controls
+          path: ${{ steps.public-png.outputs.path }}/uiui-controls.png
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Remove raw and sanitized UiUi captures
+        if: always()
+        run: rm -rf -- "$RUNNER_TEMP"/pocket-uiui-capture.* "$RUNNER_TEMP"/pocket-uiui-public.* "$RUNNER_TEMP"/pocket-uiui-test.* "$RUNNER_TEMP"/pocket-uiui-deps.*
+
+      - *cleanup_source
+
   retained-draw-list-acceptance:
     name: retained-draw-list-acceptance
     needs: verify-source
@@ -2798,6 +2987,7 @@ jobs:
       - flutter-open-platform-host
       - flutter-sdk-and-demo
       - visual-regression
+      - uiui-glass-capture
       - rust-and-js-vector-bench
       - flutter-vector-bench
       - retained-draw-list-acceptance
@@ -2828,6 +3018,8 @@ jobs:
           RES_FLUTTER_OPEN: ${{ needs.flutter-open-platform-host.result }}
           RES_FLUTTER_DEMO: ${{ needs.flutter-sdk-and-demo.result }}
           RES_VISUAL: ${{ needs.visual-regression.result }}
+          CAPTURE_UIUI_GLASS: ${{ inputs.capture_uiui_glass }}
+          RES_UIUI_CAPTURE: ${{ needs.uiui-glass-capture.result }}
           RES_VEC_RUST_JS: ${{ needs.rust-and-js-vector-bench.result }}
           RES_VEC_FLUTTER: ${{ needs.flutter-vector-bench.result }}
           RES_DRAW_LIST: ${{ needs.retained-draw-list-acceptance.result }}
@@ -2876,6 +3068,10 @@ jobs:
               fi
               ;;
           esac
+
+          if [[ "$CAPTURE_UIUI_GLASS" == true ]]; then
+            required_lanes+=("uiui-glass-capture:$RES_UIUI_CAPTURE")
+          fi
 
           passed_count=0
           required_count="${#required_lanes[@]}"
@@ -2947,6 +3143,7 @@ jobs:
             "flutter-open-platform-host:$RES_FLUTTER_OPEN"
             "flutter-sdk-and-demo:$RES_FLUTTER_DEMO"
             "visual-regression:$RES_VISUAL"
+            "uiui-glass-capture:$RES_UIUI_CAPTURE"
             "rust-and-js-vector-bench:$RES_VEC_RUST_JS"
             "flutter-vector-bench:$RES_VEC_FLUTTER"
             "retained-draw-list-acceptance:$RES_DRAW_LIST"
