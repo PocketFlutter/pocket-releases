@@ -3006,7 +3006,7 @@ jobs:
           echo "POCKET_OHOS_NDK=$ndk_root" >> "$GITHUB_ENV"
           echo "OHOS_NDK_HOME=$ndk_root" >> "$GITHUB_ENV"
 
-      - name: Build and verify OHOS libpocket_flutter.so (ELF/52-symbol/DT_NEEDED gates)
+      - name: Build and verify OHOS libpocket_flutter.so (ELF/C-ABI-symbol/DT_NEEDED gates)
         working-directory: ${{ github.workspace }}/pocket-source
         run: |
           exec 3>&1
@@ -3029,6 +3029,7 @@ jobs:
           nm = str(ndk / "llvm/bin/llvm-nm") if (ndk / "llvm/bin/llvm-nm").is_file() else "nm"
           so_path = Path("sdk/packages/pocket_ohos/ohos/libs/arm64-v8a/libpocket_flutter.so")
           lds_path = Path("sdk/native/exported_symbols_gnu.lds")
+          apple_path = Path("sdk/native/exported_symbols_apple.txt")
 
           header = subprocess.check_output([readelf, "-h", str(so_path)], text=True)
           assert "ELF64" in header and "AArch64" in header and "DYN" in header, header
@@ -3037,8 +3038,17 @@ jobs:
           load_aligns = [int(line.strip().split()[-1], 16) for line in segments.splitlines() if line.strip().startswith("LOAD")]
           assert load_aligns and all(a >= 0x4000 for a in load_aligns), segments
 
+          apple_expected = {
+              line.strip().lstrip("_")
+              for line in apple_path.read_text(encoding="utf-8").splitlines()
+              if line.strip()
+          }
           expected = set(re.findall(r"^\s*(pocket_[A-Za-z0-9_]+);", lds_path.read_text(encoding="utf-8"), re.M))
-          assert len(expected) == 52, f"Expected 52 symbols, got {len(expected)}"
+          assert len(expected) >= 52, f"Expected >=52 C-ABI symbols, got {len(expected)}"
+          assert expected == apple_expected, (
+              f"LDS/Apple C-ABI symbol drift: lds-apple={sorted(expected - apple_expected)}, "
+              f"apple-lds={sorted(apple_expected - expected)}"
+          )
           nm_lines = subprocess.check_output([nm, "-D", "--defined-only", str(so_path)], text=True).splitlines()
           bookkeeping = {"__bss_start", "_edata", "_end", "_fini", "_init"}
           actual = {
@@ -3057,11 +3067,11 @@ jobs:
           disallowed = [lib for lib in needed if lib not in allowed or any(tok in lib for tok in forbidden_tokens)]
           if disallowed or re.search(r"\((?:RPATH|RUNPATH)\)", dynamic):
               sys.exit(f"Invalid DT_NEEDED/RPATH: disallowed={disallowed}, needed={needed}")
-          print(f"PASS: {so_path} ({so_path.stat().st_size}B), align>={hex(min(load_aligns))}, 52/52 symbols, DT_NEEDED={needed}")
+          print(f"PASS: {so_path} ({so_path.stat().st_size}B), align>={hex(min(load_aligns))}, {len(actual)}/{len(expected)} symbols, DT_NEEDED={needed}")
           PY
           (cd sdk && bun test scripts/tests/export_flutter_sdk.test.ts)
           rm -f "$log_file"
-          echo "PASS: ohos-native-build NDK + ELF/52-symbol gates" >&3
+          echo "PASS: ohos-native-build NDK + ELF/C-ABI-symbol gates" >&3
 
       - uses: actions/upload-artifact@v7
         with:
