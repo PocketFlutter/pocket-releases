@@ -201,6 +201,10 @@ jobs:
             test -z "$clean_sym" && continue
             grep -Fxq "$clean_sym" "$RUNNER_TEMP/android-syms.txt"
           done < sdk/native/exported_symbols_apple.txt
+          if grep -q 'Java_dev_pocket_pocket_1flutter_PocketExternalTexturePlugin_' sdk/native/exported_symbols_gnu.lds; then
+            stage="verify_android_jni_syms"
+            grep -Fxq "Java_dev_pocket_pocket_1flutter_PocketExternalTexturePlugin_nativeQueryBackend" "$RUNNER_TEMP/android-syms.txt"
+          fi
           stage="verify_debug_info"
           if readelf -S "$so_path" | grep -q '\.debug_info'; then
             echo "::error::libpocket_flutter.so contains unexpected .debug_info section" >&3
