@@ -272,7 +272,7 @@ jobs:
   build-apple:
     name: build-apple-ios-macos
     needs: validate-source
-    runs-on: macos-15
+    runs-on: macos-26
     environment: pocket-source-ci
     steps:
       - uses: actions/checkout@v7
