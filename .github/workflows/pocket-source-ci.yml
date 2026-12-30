@@ -1000,7 +1000,7 @@ jobs:
           fi
           rm -f "$log_file"
 
-      - name: Locate failures in allowlisted glass suites
+      - name: Locate failures in allowlisted browser and glass suites
         if: ${{ !cancelled() && steps.sdk-js-suites.outcome == 'failure' }}
         working-directory: pocket-source/sdk
         env: *sdk_js_suite_env
@@ -1013,7 +1013,7 @@ jobs:
           import tempfile
 
           # Stable public IDs. Files and all unfiltered child output stay on the runner.
-          suites = {
+          glass_suites = {
               1: "tests/liquid_glass_webgl_optics.test.ts",
               3: "tests/liquid_glass_uiui_webgl.test.ts",
               6: "tests/liquid_glass_uiui_native.test.ts",
@@ -1031,14 +1031,25 @@ jobs:
               21: "tests/liquid_glass_uiui_pointer.test.ts",
               22: "tests/liquid_glass_uiui_showcase.test.ts",
           }
-          sources = {
-              **suites,
+          browser_suites = {
+              23: "scripts/tests/web_render_main_browser.test.ts",
+              25: "scripts/tests/web_render_main_browser_resize.test.ts",
+          }
+          suites = {**glass_suites, **browser_suites}
+          glass_sources = {
+              **glass_suites,
               2: "editor/test/preview_liquid_glass.test.ts",
               4: "tests/uiui_control_scene.ts",
               5: "tests/uiui_ipr_reference.ts",
               8: "tests/uiui_native_probe.ts",
               10: "editor/test/preview_one_verb_visual_acceptance.test.ts",
               11: "packages/pocket_liquid_glass/test/uiui_native_interaction.ts",
+          }
+          browser_fixture = 24
+          sources = {
+              **glass_sources,
+              **browser_suites,
+              browser_fixture: "scripts/tests/web_render_browser_fixture.ts",
           }
           root = pathlib.Path.cwd()
           temp = pathlib.Path(os.environ["RUNNER_TEMP"])
@@ -1053,24 +1064,27 @@ jobs:
           }
 
           def report(suite, log):
+              browser = suite in browser_suites
+              label = "Browser" if browser else "Glass"
+              allowed_sources = (suite, browser_fixture) if browser else glass_sources
               seen = set()
               for entry in log:
                   entry = re.sub(rb"\x1b\[[0-9;]*m", b"", entry)
                   if not entry.lstrip().startswith(b"at "):
                       continue
-                  for number, pattern in patterns.items():
-                      match = pattern.search(entry)
+                  for number in allowed_sources:
+                      match = patterns[number].search(entry)
                       if not match:
                           continue
                       position = (number, int(match[1]), int(match[2]))
                       if position not in seen:
-                          print("Glass suite=%d source=%d line=%d column=%d" % (suite, *position))
+                          print(f"{label} suite=%d source=%d line=%d column=%d" % (suite, *position))
                           seen.add(position)
                       break
                   if len(seen) == 3:
                       break
               if not seen:
-                  print("Glass suite=%d source=0 line=0 column=0" % suite)
+                  print(f"{label} suite=%d source=0 line=0 column=0" % suite)
 
           def rerun(number, environment):
               test = root / suites[number]
@@ -1080,7 +1094,7 @@ jobs:
                   try:
                       result = subprocess.run(
                           ["bun", "test", "--timeout", "60000", str(test)],
-                          env=environment, stdout=log, stderr=subprocess.STDOUT, timeout=135 if number == 9 else 90,
+                          env=environment, stdout=log, stderr=subprocess.STDOUT, timeout=135 if number == 9 or number in browser_suites else 90,
                       )
                   except OSError:
                       return
