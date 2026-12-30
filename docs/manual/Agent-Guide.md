@@ -1,6 +1,6 @@
 # Agent 工作指南
 
-适用基线为 Pocket Web SDK **0.1.33**。接到任务时先选目标端和工作目录，再选择相关章节。兼容性以实际使用的 SDK 归档和设备验证为准。
+适用基线为 Pocket Web SDK **0.1.49** 和 Flutter Open SDK **0.1.54**。接到任务时先选目标端和工作目录，再选择相关章节。兼容性以实际使用的 SDK 归档和设备验证为准。
 
 ## 按任务选入口
 
@@ -37,7 +37,7 @@ npm run build:guest -- --project-root=../my-app --outdir=../my-app/dist
 
 ## Agent CLI 与 MCP
 
-0.1.33 归档带有 `docs/AGENT_INDEX.json`、`docs/APP_DEVELOPMENT_CONTRACT.md` 和 `pocket.ts`。安装好预编译工具后，可从独立 SDK 根目录用托管工具链调用页面探针或生成 MCP 配置。将示例中的目录和路由换成项目实际值。
+Web SDK 0.1.49 归档带有 `docs/AGENT_INDEX.json`、`docs/APP_DEVELOPMENT_CONTRACT.md` 和 `pocket.ts`。安装好预编译工具后，可从独立 SDK 根目录用托管工具链调用页面探针或生成 MCP 配置。将示例中的目录和路由换成项目实际值。
 
 ```sh
 node scripts/toolchain.mjs run pocket.ts verify-page ../my-app --route=/ --json

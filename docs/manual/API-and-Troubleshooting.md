@@ -1,6 +1,8 @@
 # API 与排障
 
-适用基线为 Pocket Web SDK **0.1.33**。先用项目实际安装的版本找入口，再按症状定位到工具链、Guest、宿主或发布链路。
+小程序配置可按生效位置查阅[小程序项目与能力声明](Mini-App-Project.md)、[宿主与运行策略](Mini-App-Host.md)和[存储上限与签名目录](Mini-App-Storage.md)。
+
+适用基线为 Pocket Web SDK **0.1.49** 和 Flutter Open SDK **0.1.54**。先用项目实际安装的版本找入口，再按症状定位到工具链、Guest、宿主或发布链路。
 
 ## API 从哪里查
 
@@ -10,7 +12,7 @@
 | JS/TS 的包名、子路径和签名 | 检查具体包 `package.json` 的 `exports`。在已解包 SDK 中查看 `docs/API.md`、`docs/JS_API.md` 或归档内存在的签名目录 |
 | Flutter 接入 | [宿主与硬件](Host-and-Hardware.md)。在完整 SDK 中查 `docs/FLUTTER_API.md`、`docs/HYBRID_HOST_API.md` 和对应 Dart 公共库 |
 | 编辑器、CLI 和构建 | [项目与 Studio](Project-and-Studio.md) 与 SDK 文档 `docs/TOOLING_API.md` |
-| 版本、构建产物与兼容范围 | [0.1.33 发布说明与资产](https://github.com/PocketFlutter/pocket-releases/releases/tag/sdk-v0.1.33)；归档中的 `provenance.json` 记录构建来源 |
+| 版本、构建产物与兼容范围 | [Web SDK 0.1.49](https://github.com/PocketFlutter/pocket-releases/releases/tag/sdk-v0.1.49) · [Flutter Open SDK 0.1.54](https://github.com/PocketFlutter/pocket-releases/releases/tag/flutter-sdk-v0.1.54)。Web 归档中的 `provenance.json` 记录构建来源 |
 
 JS/TS 优先通过包的公开入口导入，Dart 从包公开的 `lib/*.dart` 库导入。平台支持需要有对应运行证据。工作区清单和公开归档之间可能存在分发范围差异。
 

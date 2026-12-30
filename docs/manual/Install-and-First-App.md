@@ -1,16 +1,31 @@
 # 安装与首个 App
 
-Pocket Web SDK 0.1.33 的安装平台是 macOS Apple Silicon（`darwin-arm64`）和 Windows x64（`win32-x64`）。需要 Node.js 22.22.2+ 和 PATH 上的 npm，推荐 Node.js 24 LTS。首次安装访问 GitHub Releases 和 npm registry。Web SDK 自带匹配的预编译工具，安装后由 SDK 管理 Bun。[0.1.33 下载与说明](https://github.com/PocketFlutter/pocket-releases/releases/tag/sdk-v0.1.33)
+Pocket Web SDK 0.1.49 的安装平台是 macOS Apple Silicon（`darwin-arm64`）和 Windows x64（`win32-x64`）。需要 Node.js 22.22.2+ 和 PATH 上的 npm，推荐 Node.js 24 LTS。首次安装访问 GitHub Releases 和 npm registry。Web SDK 自带匹配的预编译工具，安装后由 SDK 管理 Bun。[0.1.49 下载与说明](https://github.com/PocketFlutter/pocket-releases/releases/tag/sdk-v0.1.49)
 
 ## 安装 Studio
 
 macOS 终端执行以下命令。Windows x64 在 PowerShell 7 中将 `curl` 换成 `curl.exe`。
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/PocketFlutter/pocket-releases/main/scripts/install_studio.mjs | node --input-type=module - --version=0.1.33
+curl -fsSL https://raw.githubusercontent.com/PocketFlutter/pocket-releases/main/scripts/install_studio.mjs | node --input-type=module - --version=0.1.49
 ```
 
 默认安装到用户目录的 `.pocket/studio`，并在 `http://127.0.0.1:8791` 启动服务。安装器校验发行包 SHA-256、版本和来源，并运行 `setup` 与 `doctor`。加 `--no-start` 可仅安装，在 SDK 目录运行 `npm start` 可随后启动。若目录已有其他 SDK 版本，通过 Studio 的升级流程处理，或加 `--dir=<新目录>` 安装并行版本。
+
+## 安装 Flutter 宿主 SDK
+
+在 Flutter 应用的 `pubspec.yaml` 固定 Git 引用，随后在应用目录执行 `flutter pub get`。
+
+```yaml
+dependencies:
+  pocket_sdk:
+    git:
+      url: https://github.com/PocketFlutter/pocket-open-sdk.git
+      path: sdk
+      ref: sdk-v0.1.54
+```
+
+离线使用时，从发布页下载并校验 `pocket-flutter-open-sdk-0.1.54.tar.gz`，解压后将 `pocket_sdk` 指向归档内的 `sdk/`。[Flutter Open SDK 0.1.54](https://github.com/PocketFlutter/pocket-releases/releases/tag/flutter-sdk-v0.1.54)
 
 ## 创建与验收
 

@@ -1,6 +1,8 @@
 # SDK 能力与平台索引
 
-基线为 Pocket Web SDK **0.1.33** 与配套 SDK 的公开接口。以下索引区分 SDK 提供的入口、宿主提供的实现和已取得的运行证据。
+小程序配置可按生效位置查阅[小程序项目与能力声明](Mini-App-Project.md)、[宿主与运行策略](Mini-App-Host.md)和[存储上限与签名目录](Mini-App-Storage.md)。
+
+基线为 Pocket Web SDK **0.1.49** 和 Flutter Open SDK **0.1.54** 的公开接口。以下索引区分 SDK 提供的入口、宿主提供的实现和已取得的运行证据。
 
 ## 按领域查能力
 

@@ -93,17 +93,17 @@ dependencies:
     git:
       url: https://github.com/PocketFlutter/pocket-open-sdk.git
       path: sdk
-      ref: sdk-v0.1.41
+      ref: sdk-v0.1.54
   pocket_system:
     git:
       url: https://github.com/PocketFlutter/pocket-open-sdk.git
       path: sdk/packages/pocket_system
-      ref: sdk-v0.1.41
+      ref: sdk-v0.1.54
   pocket_remote_log:
     git:
       url: https://github.com/PocketFlutter/pocket-open-sdk.git
       path: sdk/packages/pocket_remote_log
-      ref: sdk-v0.1.41
+      ref: sdk-v0.1.54
 ```
 
 若使用独立 Release 压缩包，可将解压后的 `flutter/pocket_remote_log` 放回 `open-sdk/sdk/packages/pocket_remote_log` 目录并以 `path:` 引用，或直接拷贝 `lib/`。

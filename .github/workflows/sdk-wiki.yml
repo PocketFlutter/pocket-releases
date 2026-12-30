@@ -1,0 +1,83 @@
+name: Render SDK Wiki
+
+on:
+  workflow_call:
+    inputs:
+      publish:
+        type: boolean
+        required: true
+      require_tag:
+        type: string
+        default: ''
+
+# Permissions come from the caller. Only the post-release and manual publish
+# jobs grant contents: write. PR and pre-release previews are read-only.
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: sdk-wiki-${{ inputs.publish && 'publish' || github.run_id }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check renderer and release selection
+        run: node --test .github/scripts/render-sdk-wiki.test.mjs
+      - name: Render public manual against published SDKs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUIRE_TAG: ${{ inputs.require_tag }}
+          PUBLISH: ${{ inputs.publish }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$PUBLISH" == true && ("$GITHUB_REF" != refs/heads/main || "$GITHUB_REPOSITORY" != PocketFlutter/pocket-releases) ]]; then
+            echo "::error::Wiki publication is restricted to pocket-releases main"
+            exit 1
+          fi
+          wiki="$RUNNER_TEMP/sdk.wiki"
+          git clone "https://github.com/$GITHUB_REPOSITORY.wiki.git" "$wiki"
+          args=()
+          if [[ -n "$REQUIRE_TAG" ]]; then args+=(--require-tag "$REQUIRE_TAG"); fi
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          node .github/scripts/render-sdk-wiki.mjs --manual docs/manual --wiki "$wiki" \
+            --releases "$RUNNER_TEMP/releases.json" "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+          # Stage only pages owned by this manual. Never delete other Wiki pages.
+          for path in docs/manual/*.md; do
+            git -C "$wiki" add -- "${path##*/}"
+          done
+          git -C "$wiki" diff --cached --check
+          if git -C "$wiki" diff --cached --quiet; then
+            echo 'Wiki already up to date.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git -C "$wiki" diff --cached --stat | tee -a "$GITHUB_STEP_SUMMARY"
+          # Refuse to replace edits made directly on managed pages since the
+          # last sync. After reconciling them in docs/manual, record the
+          # reviewed Wiki SHA in .github/wiki-baseline.
+          base=$(git -C "$wiki" log -1 --format=%H --grep='^Pocket-Manual-Sync: ' )
+          reviewed=$(cat .github/wiki-baseline)
+          if [[ -z "$base" ]] || git -C "$wiki" merge-base --is-ancestor "$base" "$reviewed"; then
+            base=$reviewed
+          fi
+          git -C "$wiki" merge-base --is-ancestor "$base" HEAD
+          while IFS= read -r -d '' page; do
+            if ! git -C "$wiki" diff --quiet "$base" HEAD -- "$page"; then
+              echo "::error::Direct Wiki edit to $page. Reconcile it in docs/manual before publishing."
+              exit 1
+            fi
+          done < <(git -C "$wiki" diff --cached --name-only -z)
+      - name: Push Wiki without rewriting history
+        if: inputs.publish && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/sdk.wiki"
+          if git diff --cached --quiet; then exit 0; fi
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "Sync Pocket SDK manual" -m "Pocket-Manual-Sync: $GITHUB_SHA"
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push origin HEAD:master
+          echo "Published [Wiki revision $(git rev-parse --short HEAD)](https://github.com/$GITHUB_REPOSITORY/wiki/_history)." >> "$GITHUB_STEP_SUMMARY"

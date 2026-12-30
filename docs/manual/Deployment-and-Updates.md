@@ -4,7 +4,7 @@
 
 ## 浏览器与微信使用两个不同的目标
 
-在已安装的 0.1.33 Web SDK 根目录，从带 `pocket.json` 和 `manifest.json` 的 Guest 项目构建。使用独立的空输出目录，保留 WASM、QJBC、PAK、运行时、配置和构建元数据的目录关系。
+在已安装的 0.1.49 Web SDK 根目录，从带 `pocket.json` 和 `manifest.json` 的 Guest 项目构建。使用独立的空输出目录，保留 WASM、QJBC、PAK、运行时、配置和构建元数据的目录关系。
 
 ```sh
 npm run check -- /absolute/path/to/my-app
@@ -31,6 +31,7 @@ npm run build:wechat -- --project-root=/absolute/path/to/my-app --outdir=/absolu
 2. 用 Studio 的版本发布功能或 SDK 签名工具生成发布目录。先上传不可变内容，再更新可变的发布索引。核对目标能读取索引和包，索引指向与签名一致的内容。
 3. 宿主配置 `PocketUpdateConfig`。应用 JS 有更新界面时，使用集成环境中 `@pocket/devtools_ui/updates` 导出的 `createPocketUpdateClient(host)` 做 `check()`、`apply()` 和 `rollback()`，接入真实更新能力。范围敏感时用 `checkCodeOnly()`、`checkResource(resource)`。只有精确的单资源或纯代码变化才能通过相应检查。
 4. 在安装了旧版本的实际宿主上验收下载、验签、启动和新画面。另测缺失资源、签名或 ABI 不符、断网和回滚，记录最终启动的构建号。原生插件或宿主权限变化走宿主重新构建分发。
+5. 如果移动端宿主需要为**所有小程序透明热更官方 JS/TS 运行时包（Layer 1）与资源包（Layer 2）**，请在宿主中单独配置 `PocketRuntimeDepCoordinator`（与业务小程序 `PocketAppConfig.updates` 分开），按宿主 Layer 3–4 基线同步与隔离回滚；详情见 [SDK 官方依赖热更配置](Runtime-Deps-Hot-Update.md)。
 
 [更新模式](https://github.com/PocketFlutter/pocket-releases/blob/main/docs/PACKAGE_UPDATE_MODES.md) · [发布信任策略](https://github.com/PocketFlutter/pocket-releases/blob/main/docs/RELEASE_TRUST_POLICY.md) · [Studio 签名预览](https://github.com/PocketFlutter/pocket-releases/blob/main/docs/STUDIO_SIGNED_PREVIEW.md)
 
@@ -38,13 +39,14 @@ npm run build:wechat -- --project-root=/absolute/path/to/my-app --outdir=/absolu
 
 | 交付对象 | 入口和验证 |
 | --- | --- |
-| Native Studio | 打包与签名流程使用独立的 `studio-v*` 发布路径。0.1.33 基线的公开下载是 Web SDK 与自带 Editor。Native 安装包以发布页实际可见的 `studio-v*` 资产为准，安装后验证启动、预览与版本。 |
-| Web SDK 和自带 Editor | 使用 `sdk-v*` 发行及平台归档。0.1.33 是切换发行源的过渡版。更新后访问公开发行仓库。选择 macOS arm64 或 Windows x64 归档，核对校验和，保存 Studio 草稿，待发布/构建完成后更新。核对 Studio `/health` 版本并重新构建现有 Guest。 |
+| Native Studio | 打包与签名流程使用独立的 `studio-v*` 发布路径。Native 安装包以发布页实际可见的 `studio-v*` 资产为准，安装后验证启动、预览与版本。 |
+| Web SDK 和自带 Editor | 使用 `sdk-v*` 发行及平台归档。选择 macOS arm64 或 Windows x64 归档，核对校验和，保存 Studio 草稿，待发布/构建完成后更新。核对 Studio `/health` 版本并重新构建现有 Guest。 |
+| Flutter Open SDK | 公共 Git 镜像的 `sdk-v0.1.54` 或发布页上的离线归档。升级后重新构建宿主，验证 Guest 能力准入、输入和原生插件。 |
 | 单个项目包 | 依据项目的 manifest 与 lockfile 更新依赖，跑项目检查、Guest 重新构建和目标宿主回归。带 Flutter 原生插件的依赖变更还需要针对宿主平台验收。 |
 
-Web SDK 0.1.33 需要 Node.js 22.22.2 或更高。托管安装在更新时按 SDK 管理的文件清单替换，保留项目与数据。更新完成应再打开原项目并验证预览与交互。源码检出的升级遵循自身的 Git 版本工作流。
+Web SDK 0.1.49 需要 Node.js 22.22.2 或更高。托管安装在更新时按 SDK 管理的文件清单替换，保留项目与数据。更新完成应再打开原项目并验证预览与交互。源码检出的升级遵循自身的 Git 版本工作流。
 
-[0.1.33 发行与平台归档](https://github.com/PocketFlutter/pocket-releases/releases/tag/sdk-v0.1.33) · [Studio 安装](https://github.com/PocketFlutter/pocket-releases/blob/main/docs/INSTALL_STUDIO.md) · [Studio 升级与恢复](https://github.com/PocketFlutter/pocket-releases/blob/main/docs/STUDIO_UPGRADE.md) · [Native 发布流程](https://github.com/PocketFlutter/pocket-releases/blob/main/docs/NATIVE_STUDIO_RELEASE.md)
+[Web SDK 0.1.49](https://github.com/PocketFlutter/pocket-releases/releases/tag/sdk-v0.1.49) · [Flutter Open SDK 0.1.54](https://github.com/PocketFlutter/pocket-releases/releases/tag/flutter-sdk-v0.1.54) · [Studio 安装](https://github.com/PocketFlutter/pocket-releases/blob/main/docs/INSTALL_STUDIO.md) · [Studio 升级与恢复](https://github.com/PocketFlutter/pocket-releases/blob/main/docs/STUDIO_UPGRADE.md) · [Native 发布流程](https://github.com/PocketFlutter/pocket-releases/blob/main/docs/NATIVE_STUDIO_RELEASE.md)
 
 ## 按需包与云端分发
 
