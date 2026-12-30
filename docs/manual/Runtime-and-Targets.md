@@ -16,9 +16,24 @@ npm run build:web -- --project-root=/path/to/app --outdir=/path/to/output/web
 | 目标 | 运行与验收边界 |
 | --- | --- |
 | Studio / 独立开发工具 | Web SDK 0.1.49 的预编译安装包覆盖 macOS Apple Silicon 与 Windows x64。使用 Studio Preview 验证 Guest 和输入。 |
-| 浏览器 | Wasm 运行时与 Canvas 宿主。用目标浏览器检查指针、尺寸变化、IME、可见性及注册的 provider。开发工具安装平台与浏览器运行环境各自核对。 |
+| 浏览器 | Wasm 运行时与 Canvas 宿主。按 SDK 版本核对下文的 GPU 后端与回退条件，并用目标浏览器检查指针、尺寸变化、IME、可见性及注册的 provider。开发工具安装平台与浏览器运行环境各自核对。 |
 | Flutter | Flutter Open SDK 0.1.54 提供 Android arm64、iOS 15+ arm64（真机与模拟器）、macOS 12+ arm64、Windows x64 和 Linux x64 预编译运行时。按目标平台验证 FFI、IME、实际插件与权限。[Flutter Open SDK 0.1.54](https://github.com/PocketFlutter/pocket-releases/releases/tag/flutter-sdk-v0.1.54) |
 | 微信小程序 | 专用 WXWebAssembly/Canvas2D 适配器可构建单 Guest 或声明 `pocket.system.json` 的 System 应用。构建器会拒绝带 `domains.worker` 的 Guest。开发者工具与真机验证见[部署与更新](Deployment-and-Updates.md)。 |
+
+## 浏览器 GPU 渲染
+
+以下配置适用于 Web SDK 0.1.55 的通用浏览器宿主。使用其他版本时，请查阅已安装 SDK 的随包文档。Web 构建默认自动选择后端，顺序为 WebGPU、WebGL2、Canvas2D。可用的 GPU 后端会直接绘制其支持的 DrawList 帧。GPU 不可用时，Wasm 光栅化的帧经 Canvas2D 呈现。GPU 已启用时，遇到后端不支持的绘制操作也会用 Wasm 光栅化该帧，再通过当前呈现器输出。
+
+用同一 Guest、Wasm 和 SDK 宿主构建对照组时，可显式选择 Canvas2D。
+
+```sh
+npm run build:web -- --project-root=/path/to/app --outdir=/path/to/output/canvas2d --gpu-backend=canvas2d
+```
+
+- `--gpu-backend=webgpu|webgl2|canvas2d|auto` 选择首选后端，`webgpu` 可继续回退到 WebGL2 和 Canvas2D，`webgl2` 可回退到 Canvas2D。浏览器及其设备必须能创建和使用相应的 GPU 上下文。
+- `--no-gpu-draw-list` 关闭 DrawList 直绘，保留所选后端用于呈现 Wasm 光栅化的帧。显式 `--gpu-draw-list` 要求匹配的 Web 引擎，不能与 `--gpu-backend=canvas2d` 一起使用。自动模式遇到缺少 DrawList ABI 的旧引擎时会改用 Wasm 光栅化。
+- 自定义宿主可向 `PocketWebRuntime` 传入对应的 `gpuBackend` 和 `gpuDrawList` 选项。用 `(await runtime.stats()).gpuBackend` 核对实际后端，用 `lastDrawPath` 查看最近一次 DrawList 尝试是 `gpu-drawlist` 还是 `fallback-presenter`。在一段固定操作前后各读取一次 `(await runtime.stats()).gpuDrawList?.stats`，用 `gpuFrames` 增量除以 `gpuFrames` 与 `fallbackFrames` 的增量之和，得到这段操作的 DrawList 命中率。以目标浏览器复测真实画面、缩放、输入及 GPU 不可用的场景。
+- 通用 Web GPU 选项适用于主线程和受支持的 Web 渲染 Worker。主线程的 Live2D WebGL2 叠层需要 Canvas2D 宿主。Studio 的原生 Guest 预览、Flutter 和微信小程序有各自的呈现路径。
 
 ## Worker 与宿主能力
 
