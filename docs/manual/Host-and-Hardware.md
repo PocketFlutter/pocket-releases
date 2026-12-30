@@ -1,5 +1,7 @@
 # Flutter 宿主与硬件
 
+小程序配置可按生效位置查阅[小程序项目与能力声明](Mini-App-Project.md)、[宿主与运行策略](Mini-App-Host.md)和[存储上限与签名目录](Mini-App-Storage.md)。
+
 业务界面、路由、状态和设备操作策略放在 JS Guest。Flutter 负责挂载渲染面、转发输入与生命周期、解码资源，并提供明确注册的原生能力。先确定目标平台和所需能力，再决定是否需要 Flutter 宿主。
 
 ## 接入 Flutter 宿主

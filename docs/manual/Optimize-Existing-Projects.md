@@ -1,11 +1,11 @@
 # 旧项目升级与性能优化
 
-先让原项目在目标 SDK 上完整跑一遍，再针对仍存在的瓶颈迁移代码。以 0.1.33 为例，更新 Studio 可以更换 Web SDK 和 Editor 的工具链及发行源。Flutter 宿主、项目依赖和已经部署的 Guest 各有自己的版本及发布入口。 [0.1.33 发行](https://github.com/PocketFlutter/pocket-releases/releases/tag/sdk-v0.1.33) · [部署、签名与更新](Deployment-and-Updates.md)
+先让原项目在目标 SDK 上完整跑一遍，再针对仍存在的瓶颈迁移代码。更新 Studio 可升级独立 Web SDK 和 Editor。Flutter 宿主、项目依赖和已经部署的 Guest 各有自己的版本及发布入口。 [Web SDK 0.1.49](https://github.com/PocketFlutter/pocket-releases/releases/tag/sdk-v0.1.49) · [Flutter Open SDK 0.1.54](https://github.com/PocketFlutter/pocket-releases/releases/tag/flutter-sdk-v0.1.54) · [部署、签名与更新](Deployment-and-Updates.md)
 
 ## 保留可复现的旧版本
 
 - **确认项目根目录和真实运行版本。** 找到包含 `pocket.json`、`manifest.json` 的 Guest 根。Flutter 宿主通常有独立的 `pubspec.yaml`、`ios/`、`android/`，Guest 常位于 `js/`。记录运行中的 Studio 版本、Guest 编译器和 ABI、Flutter 宿主与插件锁定版本，以及 Web 实际加载的运行时和产物。生成脚本可能引用 SDK 的绝对路径，切换 SDK 后检查实际解析路径。 [项目与 Studio](Project-and-Studio.md)
-- **保存代码、构建输入和真实用户数据的恢复点。** 保存 Studio 草稿，记录提交及未提交改动，保留 `pocket.json`、`manifest.json`、`editor.json`、自定义脚本／配置／资源及现有 `pocket-lock.json`、包管理器锁文件和宿主 `pubspec.lock`。通过现有备份或导出入口保留草稿、存档、进度和持久化数据，用副本测试旧数据能否读取。保留上一组可部署产物及来源，密钥留在原有发布环境。 [Studio 升级与恢复](../STUDIO_UPGRADE.md)
+- **保存代码、构建输入和真实用户数据的恢复点。** 保存 Studio 草稿，记录提交及未提交改动，保留 `pocket.json`、`manifest.json`、`editor.json`、自定义脚本／配置／资源及现有 `pocket-lock.json`、包管理器锁文件和宿主 `pubspec.lock`。通过现有备份或导出入口保留草稿、存档、进度和持久化数据，用副本测试旧数据能否读取。保留上一组可部署产物及来源，密钥留在原有发布环境。 [Studio 升级与恢复](https://github.com/PocketFlutter/pocket-releases/blob/main/docs/STUDIO_UPGRADE.md)
 - **给 SDK 对比留出独立目录。** 将旧 SDK 与候选 SDK 分开放置，从同一项目提交分别建出独立产物。源检出保留自己的变更和分支；托管安装完成升级后核对 Studio `/health` 版本。按需在项目副本同步 `AGENTS.md` 托管块，检查差异后再提交。 [安装与首个 App](Install-and-First-App.md)
 
 ## 先量 SDK，再量项目改动
@@ -15,7 +15,7 @@
 | A → B，SDK 升级 | A 用现有版本，B 用候选版本。同一应用提交、业务配置、输入轨迹与资源，固定设备、构建模式和实际后端。B 依据目标运行端重新生成匹配产物；确需修改依赖锁或接法才能运行时，单独记录这项兼容改动及其影响。两组都启动编译后的 Guest 并用真实输入触发状态和画面变化。 |
 | B → C → B′，项目接入与消融 | 在候选 SDK 上先运行原路径 B，再逐项测试 C。每次只替换已观察到瓶颈的一处。撤销该项得到 B′，重复同一场景。保留能重复获得收益且通过独立交互验证的改动，移除被替代的状态、订阅或缓存。 |
 
-从带对应脚本的 SDK 根目录执行，替换为本机绝对路径并为不同组使用各自的输出目录。项目检查通过后，在目标运行端执行交互回归。 [工具 API](../TOOLING_API.md)
+从带对应脚本的 SDK 根目录执行，替换为本机绝对路径并为不同组使用各自的输出目录。项目检查通过后，在目标运行端执行交互回归。 [工具 API](https://github.com/PocketFlutter/pocket-releases/blob/main/docs/TOOLING_API.md)
 
 ```sh
 npm run check -- /absolute/path/to/guest

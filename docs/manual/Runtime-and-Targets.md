@@ -15,9 +15,9 @@ npm run build:web -- --project-root=/path/to/app --outdir=/path/to/output/web
 
 | 目标 | 运行与验收边界 |
 | --- | --- |
-| Studio / 独立开发工具 | 0.1.33 的预编译安装包覆盖 macOS Apple Silicon 与 Windows x64。使用 Studio Preview 验证 Guest 和输入。 |
+| Studio / 独立开发工具 | Web SDK 0.1.49 的预编译安装包覆盖 macOS Apple Silicon 与 Windows x64。使用 Studio Preview 验证 Guest 和输入。 |
 | 浏览器 | Wasm 运行时与 Canvas 宿主。用目标浏览器检查指针、尺寸变化、IME、可见性及注册的 provider。开发工具安装平台与浏览器运行环境各自核对。 |
-| Flutter | 由完整 Flutter SDK 与原生宿主承载。按目标平台验证 FFI、IME、实际插件与权限。Studio 下载包的验收覆盖独立工具链。 |
+| Flutter | Flutter Open SDK 0.1.54 提供 Android arm64、iOS 15+ arm64（真机与模拟器）、macOS 12+ arm64、Windows x64 和 Linux x64 预编译运行时。按目标平台验证 FFI、IME、实际插件与权限。[Flutter Open SDK 0.1.54](https://github.com/PocketFlutter/pocket-releases/releases/tag/flutter-sdk-v0.1.54) |
 | 微信小程序 | 专用 WXWebAssembly/Canvas2D 适配器可构建单 Guest 或声明 `pocket.system.json` 的 System 应用。构建器会拒绝带 `domains.worker` 的 Guest。开发者工具与真机验证见[部署与更新](Deployment-and-Updates.md)。 |
 
 ## Worker 与宿主能力

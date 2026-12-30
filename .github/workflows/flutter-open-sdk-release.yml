@@ -37,6 +37,15 @@ defaults:
     shell: bash
 
 jobs:
+  validate-wiki:
+    name: Validate SDK Wiki
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/sdk-wiki.yml
+    with:
+      publish: false
+
   validate-source:
     name: validate-source
     if: github.ref == 'refs/heads/main'
@@ -1126,10 +1135,11 @@ jobs:
 
   publish:
     name: Publish Flutter Open-SDK Release & Git Repo
-    needs: [validate-source, export-and-verify, verify-desktop-consumer]
+    needs: [validate-source, export-and-verify, verify-desktop-consumer, validate-wiki]
     if: >-
       !cancelled() &&
       inputs.publish_release &&
+      needs.validate-wiki.result == 'success' &&
       inputs.source_branch == '' &&
       needs.validate-source.result == 'success' &&
       needs.export-and-verify.result == 'success' &&
@@ -1259,3 +1269,17 @@ jobs:
           test -s "$anon_check/sdk/packages/pocket_flutter/windows/bin/pocket_flutter.dll"
           test -s "$anon_check/sdk/packages/pocket_flutter/linux/lib/libpocket_flutter.so"
           rm -rf "$anon_check"
+
+  sync-wiki:
+    name: Publish SDK Wiki
+    needs: [publish, validate-source]
+    if: >-
+      !cancelled() &&
+      inputs.publish_release &&
+      needs.publish.result == 'success'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/sdk-wiki.yml
+    with:
+      publish: true
+      require_tag: ${{ needs.validate-source.outputs.tag }}

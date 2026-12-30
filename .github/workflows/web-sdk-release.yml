@@ -24,6 +24,15 @@ defaults:
     shell: bash
 
 jobs:
+  validate-wiki:
+    name: Validate SDK Wiki
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/sdk-wiki.yml
+    with:
+      publish: false
+
   web-engine:
     name: package-web-engine
     if: github.ref == 'refs/heads/main'
@@ -503,10 +512,11 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [web-engine, bundle, verify]
+    needs: [web-engine, bundle, verify, validate-wiki]
     if: >-
       !cancelled() &&
       inputs.publish_release &&
+      needs.validate-wiki.result == 'success' &&
       needs.web-engine.result == 'success' &&
       needs.bundle.result == 'success' &&
       needs.verify.result == 'success'
@@ -613,3 +623,17 @@ jobs:
             --notes-file "$RUNNER_TEMP/release-notes.md" \
             --latest
           rm -f "$RUNNER_TEMP/release-notes.md"
+
+  sync-wiki:
+    name: Publish SDK Wiki
+    needs: [release, web-engine]
+    if: >-
+      !cancelled() &&
+      inputs.publish_release &&
+      needs.release.result == 'success'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/sdk-wiki.yml
+    with:
+      publish: true
+      require_tag: ${{ needs.web-engine.outputs.tag }}

@@ -1,4 +1,4 @@
-# Pocket SDK 0.1.33 性能优化闭环
+# Pocket SDK 性能优化闭环
 
 适用于 Pocket App、游戏和视觉小说。收到“继续优化”时，先找一条能复现的慢路径，再决定本轮只改变什么。效果以目标运行端上的实测和独立的行为验证为准。Flutter 负责绘制、输入/IME、生命周期与资源及原生能力边界，页面状态、交互和业务调度继续留在 JS。沿用当前 SDK 锁定的 Guest 编译与执行管线。 [能力与平台边界](Capabilities.md)
 
@@ -14,7 +14,7 @@
 
 ### 用探针和 Web 帧报告找耗时
 
-本页以 0.1.33 为使用基线。以下探针脚本、Web 诊断字段和宿主优化仅在包含相应功能的 SDK 版本中可用。按当前安装版本的脚手架、运行时与 Worker 核对可用项。
+本页以 Web SDK 0.1.49 和 Flutter Open SDK 0.1.54 为使用基线。以下探针脚本、Web 诊断字段和宿主优化仅在包含相应功能的 SDK 版本中可用。按当前安装版本的脚手架、运行时与 Worker 核对可用项。
 
 支持探针的脚手架会生成 `npm run probe`，用 Pocket SDK 自带的 `pocket_probe` 执行真实 Guest。先按项目规则跑行为检查。排查具体场景时，在 Guest 目录的 CI 中执行下列命令，将视口和点击位置换成实际参数。复杂场景使用项目自己的输入回放，并确认落在同一页面和状态。
 
@@ -132,7 +132,7 @@ if (slow && p.sampleCount) {
 - 活跃战斗或动画保留所需的模拟及帧回调。暂停菜单、静止界面和事件等待期间，移除空转回调，使用框架事件和一次性期限，例如 `after()`。帧率或 simulation tick 频率属于需要单独消融的变量，改 `--tick-hz` 要重验物理、定时、输入响应和确定性。检查恢复后的首帧、长时间等待、异步响应和旧宿主的兼容行为。 [调度实现](https://github.com/PocketFlutter/pocket-releases/blob/main/docs/GLYPH_AND_SCHEDULER_IMPLEMENTATION.md) · [构建参数](https://github.com/PocketFlutter/pocket-releases/blob/main/docs/TOOLING_API.md)
 - 从官方输入路径观察真实变化。独立 Web 的宿主选项 `gameInput: true` 启用 Canvas 聚焦及标准映射手柄采样。检查焦点、重复键、死区、失焦、断开、恢复和文本编辑时的隔离。注入输入可验证协议，实体 USB／蓝牙手柄兼容性需要实机。 [游戏输入实现](https://github.com/PocketFlutter/pocket-releases/blob/main/docs/GAME_INPUT_IMPLEMENTATION.md)
 - Canvas 或自绘场景优先复用静态几何和资源句柄。若分配、编码或上传实测偏高，保留可复用缓冲，按内容变化更新资源，计入持有者卸载时的释放成本。纹理消融要同时看上传次数、峰值内存、裁剪和显示尺寸。仅在有分配证据时引入有界复用。
-- 静态 SVG 可用 `PocketVector` 的 PAK 路径，动态矢量用 `PocketVector`／`PocketPath`。Flutter 的 `PocketView.vectorRenderMode` 默认 `cachedPicture`，也可对照 `directPath` 或 `autoRasterCache`。对同一资源测冷／热、固定与连续变化的尺寸和颜色，同时观察缓存代价。软件 raster 路径会明确拒绝 PVEC 矢量操作，按实际后端记录支持状态并验证视觉结果。矢量模式见 0.1.33 SDK 压缩包中的 `docs/SVG_VECTOR_IMPLEMENTATION.md`。 [动态图片资源](https://github.com/PocketFlutter/pocket-releases/blob/main/docs/DYNAMIC_IMAGE_RESOURCES.md)
+- 静态 SVG 可用 `PocketVector` 的 PAK 路径，动态矢量用 `PocketVector`／`PocketPath`。Flutter 的 `PocketView.vectorRenderMode` 默认 `cachedPicture`，也可对照 `directPath` 或 `autoRasterCache`。对同一资源测冷／热、固定与连续变化的尺寸和颜色，同时观察缓存代价。软件 raster 路径会明确拒绝 PVEC 矢量操作，按实际后端记录支持状态并验证视觉结果。矢量模式见 Web SDK 0.1.49 压缩包中的 `docs/SVG_VECTOR_IMPLEMENTATION.md`。 [动态图片资源](https://github.com/PocketFlutter/pocket-releases/blob/main/docs/DYNAMIC_IMAGE_RESOURCES.md)
 
 ### 图片、PAK 和持续媒体
 
@@ -156,7 +156,7 @@ npm run build:guest -- --project-root=/path/to/project --outdir=/path/to/guest-o
 npm run build:web -- --project-root=/path/to/project --outdir=/path/to/web-output
 ```
 
-使用含 `sdk/pocket.ts` 且已配置 native probe 的源 SDK 时，可从仓库根目录运行以下命令，替换实际路由与目标视口大小。参数见 0.1.33 SDK 压缩包中的 `docs/TOOLING_API.md`。
+使用含 `sdk/pocket.ts` 且已配置 native probe 的源 SDK 时，可从仓库根目录运行以下命令，替换实际路由与目标视口大小。参数见 Web SDK 0.1.49 压缩包中的 `docs/TOOLING_API.md`。
 
 ```sh
 bun sdk/pocket.ts verify-page /path/to/project --route=/ --width=360 --height=640 --mode=release --json
