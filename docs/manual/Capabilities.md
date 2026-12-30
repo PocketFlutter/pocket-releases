@@ -11,7 +11,7 @@
 | UI、焦点与 IME | `@pocket/ui` 的布局、文本、输入、滚动和响应式原语 | 宿主提供触摸/指针、键盘、IME、安全区和显示尺寸。验证中文输入组合态、焦点与返回 |
 | 路由、应用壳与生命周期 | `@pocket/router`、保留式 `RouteView`、`usePocketBackHandler` | 在切换和返回后验证滚动、表单和路由状态保留 |
 | 主题、动效与长列表 | `@pocket/skins`、`@pocket/arc`、`@pocket/looseleaf`、`@pocket/liquid_glass`、`@pocket/fast` | 玻璃效果依赖对应渲染路径。虚拟列表需要用实际数据量和滚动方式复测 |
-| Guest、资源与图形 | 固定版本编译链、QuickJS 字节码 `app.qjbc`、`app.bytecode.json`、`app.pak`、SVG/PVEC | 浏览器运行 WASM + Canvas2D。核对目标端渲染、字体和 SVG 子集 |
+| Guest、资源与图形 | 固定版本编译链、QuickJS 字节码 `app.qjbc`、`app.bytecode.json`、`app.pak`、SVG/PVEC | Web SDK 0.1.49 基线为 WASM + Canvas2D。按版本核对[通用 Web GPU 后端与回退](Runtime-and-Targets.md#浏览器-gpu-渲染)，并复测目标端字体和 SVG 子集 |
 | 多应用与系统表面 | `@pocket/surfaces` 与 SystemUI 宿主接口 | 宿主接管应用装载、表面呈现和内存策略。检查权限隔离、挂起/恢复和返回结果 |
 | Worker 与异步 I/O | 独立 JS Worker、可选 Dart Dio I/O、浏览器渲染 Worker | 各自有不同入口和平台条件。声明 Worker 和网络来源后验证取消、错误和回收 |
 | 游戏与视听内容 | 游戏输入、矢量/纹理绘制、音视频生命周期和动画 | 检验真实指针、键盘或控制器输入，以及可观察帧变化。媒体解码与手柄支持逐端验证 |

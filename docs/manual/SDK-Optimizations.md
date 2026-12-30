@@ -29,6 +29,8 @@ Agent 收到“把 SDK 优化应用到现有项目”时，先确认项目实际
 
 ## 版本边界
 
+- **Web GPU DrawList 配置适用于 Web SDK 0.1.55。** 通用 Web 宿主默认协商 WebGPU、WebGL2 和 Canvas2D。比较同一项目默认协商与显式 Canvas2D 的真实画面和帧耗时，同时记录最终后端及实际绘制路径。[浏览器 GPU 渲染](Runtime-and-Targets.md#浏览器-gpu-渲染)
+
 - **路由动效自 0.1.47 扩展。** 默认 `RouteView` 转场可用 `transition="none"` 或 `animate={false}` 关闭。复测桌面端时长、减少动态效果和路由返回后的状态。
 - **签名资源分组自 0.1.48 提供。** 用 `assetGroups` 把启动必需资源与章节资源分开，先下载 boot 闭包。对照完整包与分组交付，比较首启等待、首次进入章节和断点恢复。 [0.1.48 发布说明](https://github.com/PocketFlutter/pocket-releases/releases/tag/sdk-v0.1.48)
 - **系统宿主音频自 0.1.49 默认注册。** `PocketSystemHost` 和 `PocketSystemHostApplication` 默认注册 `dart.audio`，保留自定义工厂和能力上限规则，可用 `enableDefaultAudio: false` 关闭。在 SystemUI 和子应用各验证播放及拒绝路径。 [0.1.49 发布说明](https://github.com/PocketFlutter/pocket-releases/releases/tag/sdk-v0.1.49)
