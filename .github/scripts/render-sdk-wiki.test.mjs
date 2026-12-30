@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, writeFile, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -41,7 +41,7 @@ async function fixture(context) {
   await mkdir(wiki);
   await writeFile(releases, JSON.stringify(records));
   const source = {
-    'Home.md': `# Manual\n\n[Host](Mini-App-Host.md)\n\n[Private notes](Extra.md)\n\n[History](\${repo}/wiki/_history)\n`,
+    'Home.md': `# Manual\n\n[Host](Mini-App-Host.md)\n\n[Private notes](Extra.md)\n\n[History](${repo}/wiki/_history)\n`,
     '_Sidebar.md': '### Web 0.1.49 · Flutter 0.1.54\n\n[Host](Mini-App-Host.md)\n',
     'Mini-App-Project.md': '# Project\n\nPocket Web SDK 0.1.49\n',
     'Mini-App-Host.md': '# Host\n\n适用于 Pocket Flutter SDK **0.1.54**。\n\n[API](../FLUTTER_API.md#example)\n',
@@ -101,4 +101,12 @@ test('validates required pages and link targets before writing', async (context)
   await assert.rejects(readFile(join(paths.wiki, 'Home.md')), { code: 'ENOENT' });
   await rm(join(paths.manual, 'Mini-App-Storage.md'));
   await assert.rejects(renderWiki(paths), /Missing required manual page: Mini-App-Storage/);
+});
+
+test('rejects symlinks at managed output paths', async (context) => {
+  const paths = await fixture(context);
+  const target = join(paths.manual, 'Home.md');
+  await symlink(target, join(paths.wiki, 'Home.md'));
+  await assert.rejects(renderWiki(paths), /Wiki output is not a regular file: Home.md/);
+  assert.equal(await readFile(target, 'utf8'), paths.source['Home.md']);
 });

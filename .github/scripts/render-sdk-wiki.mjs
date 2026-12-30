@@ -108,7 +108,7 @@ function formatHome(source, releases) {
 function rewriteTarget(target, page, pages, docs) {
   if (target.startsWith(wikiUrl + '/')) {
     const name = decodeURIComponent(target.slice(wikiUrl.length + 1).split(/[?#]/)[0]);
-    if (!pages.has(name)) throw new Error(`${page}: unknown Wiki page ${name}`);
+    if (name !== '_history' && !pages.has(name)) throw new Error(`${page}: unknown Wiki page ${name}`);
     return target;
   }
   if (/^(?:[a-z][a-z\d+.-]*:|\/|#)/i.test(target)) return target;
