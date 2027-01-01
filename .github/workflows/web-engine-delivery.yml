@@ -17,20 +17,33 @@ concurrency:
 
 jobs:
   deliver:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      github.repository == 'PocketFlutter/pocket-releases' &&
+      github.actor == 'CodeEagle' &&
+      github.triggering_actor == 'CodeEagle'
     runs-on: ubuntu-24.04
     environment: pocket-source-ci
     defaults:
       run:
         shell: bash
     steps:
-      - name: Validate source commit input
+      - name: Reject debug mode
+        env:
+          RUNNER_DEBUG_MODE: ${{ runner.debug }}
+        run: |
+          [[ "$RUNNER_DEBUG_MODE" != 1 ]] || { echo "::error::Debug logging is prohibited for Web engine delivery"; exit 1; }
+
+      - name: Validate approved source commit
         id: source
         env:
           SOURCE_SHA: ${{ inputs.source_sha }}
+          APPROVED_SOURCE_SHA: ${{ secrets.TAPP_ENGINE_SOURCE_SHA }}
         run: |
-          [[ "$SOURCE_SHA" =~ ^[0-9a-fA-F]{40}$ ]] || { echo "::error::Expected a full 40-character source SHA"; exit 1; }
-          printf 'sha=%s\n' "${SOURCE_SHA,,}" >> "$GITHUB_OUTPUT"
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ && "$SOURCE_SHA" == "$APPROVED_SOURCE_SHA" ]] ||
+            { echo "::error::Source SHA does not match the approved delivery commit"; exit 1; }
+          printf 'sha=%s\n' "$SOURCE_SHA" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v7
         with:
