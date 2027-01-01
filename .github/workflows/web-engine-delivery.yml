@@ -108,6 +108,8 @@ jobs:
           import http.client
           import os
           import re
+          import socket
+          import ssl
           from pathlib import Path
           from urllib.parse import urlsplit
 
@@ -149,8 +151,23 @@ jobs:
           except Exception:
               raise SystemExit("::error::Web engine delivery configuration or outputs failed validation") from None
 
+          def failure_category(error):
+              if isinstance(error, TimeoutError):
+                  return "timeout"
+              if isinstance(error, socket.gaierror):
+                  return "dns"
+              if isinstance(error, ssl.SSLError):
+                  return "tls"
+              if isinstance(error, ConnectionError):
+                  return "connection"
+              if isinstance(error, http.client.HTTPException):
+                  return "http_protocol"
+              if isinstance(error, OSError):
+                  return "io"
+              return "unexpected"
+
           for path, content_type, url in uploads:
-              connection = http.client.HTTPSConnection(url.netloc, timeout=60)
+              connection = http.client.HTTPSConnection(url.netloc, timeout=180, blocksize=64 * 1024)
               try:
                   with path.open("rb") as body:
                       size = os.fstat(body.fileno()).st_size
@@ -161,10 +178,12 @@ jobs:
                           "Content-Type": content_type,
                           "x-cos-forbid-overwrite": "true",
                       })
-                      if connection.getresponse().status != 200:
-                          raise OSError("COS did not accept the PUT")
-              except Exception:
-                  raise SystemExit(f"::error::Web engine delivery failed for {path.name}") from None
+                      status = connection.getresponse().status
+                      if status != 200:
+                          raise SystemExit(f"::error::Web engine delivery failed for {path.name} (HTTP {status})")
+              except Exception as error:
+                  category = failure_category(error)
+                  raise SystemExit(f"::error::Web engine delivery failed for {path.name} ({category})") from None
               finally:
                   connection.close()
               print(f"{path.name} SHA-256 {digest}")
